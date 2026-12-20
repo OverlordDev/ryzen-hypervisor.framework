@@ -211,6 +211,18 @@ void testControls()
     f.st.write(0x4012, 0);
     f.st.applyControls();
     CHECK(!(f.vmcb.save.efer & EFER_LMA) && (f.vmcb.save.efer & EFER_SVME));
+
+    /* AMD SVM Pause Filter tuning when CPU_PAUSE_EXIT is requested and hardware supports it. */
+    f.st.write(0x4002, CPU_PAUSE_EXIT);
+    f.st.applyControls(0);
+    CHECK((c.interceptVec3 & V3_PAUSE) && c.pauseFilterCount == 0 && c.pauseFilterThresh == 0);
+    f.st.applyControls(kSvmFeatPauseFilter);
+    CHECK((c.interceptVec3 & V3_PAUSE) && c.pauseFilterCount == kPauseFilterCount && c.pauseFilterThresh == 0);
+    f.st.applyControls(kSvmFeatPauseFilter | kSvmFeatPauseThresh);
+    CHECK((c.interceptVec3 & V3_PAUSE) && c.pauseFilterCount == kPauseFilterCount && c.pauseFilterThresh == kPauseFilterThresh);
+    f.st.write(0x4002, 0);
+    f.st.applyControls(kSvmFeatPauseFilter | kSvmFeatPauseThresh);
+    CHECK(!(c.interceptVec3 & V3_PAUSE) && c.pauseFilterCount == 0 && c.pauseFilterThresh == 0);
 }
 
 void testEventInjection()
@@ -268,11 +280,20 @@ void testRecordExit()
     CHECK(f.st.recordExit(1 | 4) && rd(f, 0x4402) == VMX_EPT_VIOLATION && rd(f, 0x2400) == 0x101010);
     CHECK((rd(f, 0x6400) & 7) == 2 && (rd(f, 0x6400) & (1 << 3)) && !(rd(f, 0x6400) & (1 << 4)));
 
-    /* An interrupted event delivery is reported as IDT-vectoring information. */
+    /* An interrupted event delivery is reported as IDT-vectoring information with reserved bits (30:12) cleared. */
     f.vmcb.control.exitCode = EXIT_HLT;
-    f.vmcb.control.exitIntInfo = (1u << 31) | (3u << 8) | 14;
+    f.vmcb.control.exitIntInfo = (1u << 31) | (1u << 12) | (3u << 8) | 14;
     f.vmcb.control.exitIntInfoErr = 4;
     CHECK(f.st.recordExit(0) && rd(f, 0x4408) == ((1u << 31) | (3u << 8) | 14) && rd(f, 0x440a) == 4);
+
+    /* Interrupted NMI delivery (type 2) clears NMI blocking (bit 3) in guest interruptibility state. */
+    f.st.write(F_GUEST_INTERRUPTIBILITY, 8);
+    CHECK((rd(f, F_GUEST_INTERRUPTIBILITY) & 8) == 8);
+    f.vmcb.control.exitCode = EXIT_HLT;
+    f.vmcb.control.exitIntInfo = (1u << 31) | (1u << 12) | (2u << 8) | 2;
+    f.vmcb.control.exitIntInfoErr = 0;
+    CHECK(f.st.recordExit(0) && rd(f, 0x4408) == ((1u << 31) | (2u << 8) | 2));
+    CHECK((rd(f, F_GUEST_INTERRUPTIBILITY) & 8) == 0);
 
     /* Exits with no VMX meaning leave the fields alone and say so. */
     f.vmcb.control.exitCode = 0x80;                             /* VMRUN executed by the guest */

@@ -238,9 +238,9 @@ int main(void)
         return 1;
     }
 
-    uint64_t flags = RHV_VMCREATE_VMX, ramSize = 0;
-    uint32_t cnt = 1;
-    kr = IOConnectCallScalarMethod(conn, kRHVMethodVmCreate, &flags, 1, &ramSize, &cnt);
+    uint64_t flags = RHV_VMCREATE_VMX, out[2] = { 0, 0 };
+    uint32_t cnt = 2;
+    kr = IOConnectCallScalarMethod(conn, kRHVMethodVmCreate, &flags, 1, out, &cnt);
     if (kr != KERN_SUCCESS) {
         fprintf(stderr, "VmCreate failed: 0x%x (ABI %d: is the kext new enough?)\n", kr, RHV_ABI_VERSION);
         return 1;

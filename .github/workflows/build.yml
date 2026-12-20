@@ -1,0 +1,65 @@
+name: Build & Test (macOS x86_64)
+
+on:
+  push:
+    branches:
+      - main
+      - 'feat/**'
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+jobs:
+  build-test:
+    runs-on: macos-15-intel
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Toolchain info
+        run: |
+          uname -a
+          sw_vers
+          xcrun --sdk macosx --show-sdk-path
+          clang --version
+
+      - name: Run host unit tests (ASan + UBSan + -Werror)
+        run: make test
+
+      - name: Build tools, shim, and kext
+        run: |
+          make -C kext clean
+          make tools shim kext
+
+      - name: Build RyzenHV Manager app
+        run: |
+          VER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' kext/Info.plist)"
+          ./app/build-app.sh "$VER"
+
+      - name: Package release archive
+        run: |
+          VER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' kext/Info.plist)"
+          STAGE="dist/ryzenhv-${VER}-macos-x86_64"
+          rm -rf "$STAGE" "dist/ryzenhv-${VER}-macos-x86_64.tar.gz"
+          mkdir -p "$STAGE/bin" "$STAGE/lib" "$STAGE/scripts" "$STAGE/docs"
+          cp -R build/RyzenHV.kext "$STAGE/RyzenHV.kext"
+          cp build/libryzenhv.dylib "$STAGE/lib/"
+          cp build/rhv-info build/rhv-patchcheck build/hvf-e2e-test build/hvf-smoke              build/hvf-ro-map-test build/rhv-guest-test build/rhv-map-test              build/rhv-vmx-test build/rhv-long-test "$STAGE/bin/"
+          cp scripts/*.sh "$STAGE/scripts/"
+          cp README.md LICENSE "$STAGE/"
+          cp docs/*.md "$STAGE/docs/" 2>/dev/null || true
+          tar -C dist -czf "dist/ryzenhv-${VER}-macos-x86_64.tar.gz" "ryzenhv-${VER}-macos-x86_64"
+          ( cd dist && shasum -a 256 "ryzenhv-${VER}-macos-x86_64.tar.gz" > "ryzenhv-${VER}-macos-x86_64.tar.gz.sha256" )
+          cp app/build/RyzenHV-app.zip "dist/RyzenHV-${VER}-app.zip"
+          ( cd dist && shasum -a 256 "RyzenHV-${VER}-app.zip" > "RyzenHV-${VER}-app.zip.sha256" )
+          ls -la dist/
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ryzenhv-macos-x86_64
+          path: |
+            dist/*.tar.gz
+            dist/*.zip
+            dist/*.sha256

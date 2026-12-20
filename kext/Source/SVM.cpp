@@ -40,6 +40,7 @@ bool                      gWantEnabled;               /* enableAll() succeeded: 
 uint32_t                  gNCpus;
 volatile SInt32           gActive;
 volatile SInt32           gHealed;    /* times ensureThisCpu() restored EFER.SVME or VM_HSAVE_PA */
+volatile uint64_t         gAsidEpoch = 1; /* bumped on SVM enable/disable/resume to flush ASIDs */
 volatile SInt32           gSeen;      /* CPUs that ran probeAction */
 volatile SInt32           gMaxIndex;  /* highest cpu_number() seen */
 volatile bool             gReadMsrs = true;   /* set before the probe rendezvous */
@@ -338,6 +339,7 @@ uint32_t enableAll()
     } else {
         RHV_INFO("SVM enabled on %u CPUs", active);
     }
+    __atomic_add_fetch(&gAsidEpoch, 1, __ATOMIC_RELEASE);
     gWantEnabled = active > 0;
     return active;
 }
@@ -352,6 +354,7 @@ void disableAll()
         gActive = 0;
     }
     bzero(gOn, sizeof(gOn));
+    __atomic_add_fetch(&gAsidEpoch, 1, __ATOMIC_RELEASE);
     gWantEnabled = false;
     gSuspended   = false;
     freeHostSave();
@@ -380,6 +383,7 @@ uint32_t resume()
     bzero(gOn, sizeof(gOn));
     mp_rendezvous_no_intrs(enableAction, nullptr);
 
+    __atomic_add_fetch(&gAsidEpoch, 1, __ATOMIC_RELEASE);
     uint32_t active = (uint32_t)gActive;
     if (active != usableCount())
         RHV_ERR("wake: only %u of %u CPUs re-enabled", active, usableCount());
@@ -459,6 +463,11 @@ int ensureThisCpu()
 uint32_t healedCount()
 {
     return (uint32_t)gHealed;
+}
+
+uint64_t asidEpoch()
+{
+    return __atomic_load_n(&gAsidEpoch, __ATOMIC_ACQUIRE);
 }
 
 uint32_t cpuCount()

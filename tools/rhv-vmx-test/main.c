@@ -174,9 +174,10 @@ int main(void)
         return 1;
     }
 
-    uint64_t flags = RHV_VMCREATE_VMX, ramSize = 0;
-    uint32_t outCnt = 1;
-    kr = IOConnectCallScalarMethod(conn, kRHVMethodVmCreate, &flags, 1, &ramSize, &outCnt);
+    uint64_t flags = RHV_VMCREATE_VMX, createOut[2] = { 0, 0 };
+    uint32_t outCnt = 2;
+    kr = IOConnectCallScalarMethod(conn, kRHVMethodVmCreate, &flags, 1, createOut, &outCnt);
+    uint64_t ramSize = createOut[0];
     if (kr != KERN_SUCCESS) {
         fprintf(stderr, "VmCreate(VMX) failed: 0x%x (root? rhv_enable_svm=1? ABI %d?)\n", kr, RHV_ABI_VERSION);
         return 1;

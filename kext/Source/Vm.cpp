@@ -32,6 +32,12 @@ const uint64_t kTimesliceNs = 10ull * 1000 * 1000;   /* return to userland at le
 
 const uint64_t kGuestPat = 0x0007040600070406ull;   /* power-on default PAT */
 
+static_assert(rhv::vmx::kSvmFeatPauseFilter == RHV_SVM_FEAT_PAUSE_FILTER, "pause filter bit mismatch");
+static_assert(rhv::vmx::kSvmFeatPauseThresh == RHV_SVM_FEAT_PAUSE_THRESH, "pause thresh bit mismatch");
+
+/* Per-physical-CPU ASID generation allocator (accessed with interrupts disabled on that pCPU). */
+rhv::asid::Pool<RHV_MAX_CPUS> gAsidPool;
+
 static_assert(RHV_GUEST_RAM_SIZE % 4096 == 0, "guest RAM must be page sized");
 static_assert((int)RHV_MEM_READ == (int)rhv::npt::PERM_R && (int)RHV_MEM_WRITE == (int)rhv::npt::PERM_W &&
                   (int)RHV_MEM_EXEC == (int)rhv::npt::PERM_X,
@@ -90,7 +96,7 @@ void setSeg(Seg &s, uint16_t selector, uint64_t base, uint32_t limit, uint16_t a
 
 namespace {
 IOLock *gSharedLock;                       /* guards the registry below */
-com_overlorddev_RyzenHVVmShared *gShared[16];
+com_overlorddev_RyzenHVVmShared *gShared[64];
 uint64_t gNextId = 1;
 
 IOLock *sharedLock()
@@ -173,6 +179,7 @@ bool com_overlorddev_RyzenHVVmShared::init()
     bzero(fVcpus, sizeof(fVcpus));
     fRam = nullptr;
     fPagesMapped = 0;
+    fTlbGen = 1;
     fRw = IORWLockAlloc();
     fRegLock = IOLockAlloc();
     return fRw && fRegLock;
@@ -264,23 +271,30 @@ void com_overlorddev_RyzenHVVmShared::kickAll()
     IOLockUnlock(fRegLock);
 }
 
-/* Called for every page that stops pointing into `b`. The last one unpins and frees it. */
-void com_overlorddev_RyzenHVVmShared::dropPage(Backing *b)
+/* Called when `pages` (4 KiB units) stop pointing into `b`. The last one unpins and frees it. */
+void com_overlorddev_RyzenHVVmShared::dropPages(Backing *b, uint64_t pages)
 {
-    if (--b->live != 0)
+    b->live -= pages;
+    if (b->live != 0)
         return;
     b->md->complete(b->dir);
     b->md->release();
     IOFree(b, sizeof(*b));
 }
 
-/* Table::clear/shutdown callback: one call per page that is still mapped. */
+/* Table::clear/shutdown callback: one call per 4 KiB page that is still mapped. */
 void com_overlorddev_RyzenHVVmShared::releaseOwner(void *ctx, void *owner)
 {
+    releaseOwnerN(ctx, owner, 1);
+}
+
+/* Table::unmapRange callback: drops `pages` (1 for 4 KiB, 512 for 2 MiB) in one shot. */
+void com_overlorddev_RyzenHVVmShared::releaseOwnerN(void *ctx, void *owner, uint64_t pages)
+{
     com_overlorddev_RyzenHVVmShared *vm = static_cast<com_overlorddev_RyzenHVVmShared *>(ctx);
-    vm->fPagesMapped--;
-    RHV_STAT_ADD(vmPagesMapped, -1);
-    dropPage(static_cast<Backing *>(owner));
+    vm->fPagesMapped -= pages;
+    RHV_STAT_ADD(vmPagesMapped, -(int64_t)pages);
+    dropPages(static_cast<Backing *>(owner), pages);
 }
 
 /* Where byte `offset` of `ctx` (an IOMemoryDescriptor) lives in physical memory, see rhv::npt::SegmentFn. */
@@ -360,15 +374,8 @@ IOReturn com_overlorddev_RyzenHVVmShared::mapDescriptorLocked(IOMemoryDescriptor
     b->live += done / 4096;
 
     if (rc != kIOReturnSuccess) {
-        /* Take back what was mapped so far. */
-        for (uint64_t q = 0; q < done; q += 4096) {
-            void *owner = fNpt.unmap(gpa + q);
-            if (owner) {
-                fPagesMapped--;
-                RHV_STAT_ADD(vmPagesMapped, -1);
-                dropPage(static_cast<Backing *>(owner));
-            }
-        }
+        /* Take back what was mapped so far (handles both 4 KiB and 2 MiB leaves). */
+        fNpt.unmapRange(gpa, done, &releaseOwnerN, this);
     }
     dropPage(b);          /* frees the backing right away if nothing is mapped */
     return rc;
@@ -390,6 +397,8 @@ IOReturn com_overlorddev_RyzenHVVmShared::map(task_t task, uint64_t uva, uint64_
     kickAll();
     IORWLockWrite(fRw);            /* no vCPU is inside the guest while the tables change */
     IOReturn rc = mapDescriptorLocked(md, gpa, size, perm);
+    if (rc == kIOReturnSuccess)
+        __atomic_add_fetch(&fTlbGen, 1, __ATOMIC_RELEASE);
     IORWLockUnlock(fRw);
 
     md->release();                 /* the backing took its own reference */
@@ -405,10 +414,9 @@ IOReturn com_overlorddev_RyzenHVVmShared::map(task_t task, uint64_t uva, uint64_
     return rc;
 }
 
-IOReturn com_overlorddev_RyzenHVVmShared::readPhys(uint64_t gpa, void *dst, size_t len)
+IOReturn com_overlorddev_RyzenHVVmShared::readPhysLocked(uint64_t gpa, void *dst, size_t len)
 {
     uint8_t *out = (uint8_t *)dst;
-    IORWLockRead(fRw);                     /* a map/unmap waits; the pages are pinned while they are mapped */
     IOReturn rc = kIOReturnSuccess;
     while (len) {
         const size_t inPage = 4096 - (size_t)(gpa & 0xFFF);
@@ -431,6 +439,13 @@ IOReturn com_overlorddev_RyzenHVVmShared::readPhys(uint64_t gpa, void *dst, size
         }
         out += n; gpa += n; len -= n;
     }
+    return rc;
+}
+
+IOReturn com_overlorddev_RyzenHVVmShared::readPhys(uint64_t gpa, void *dst, size_t len)
+{
+    IORWLockRead(fRw);                     /* a map/unmap waits; the pages are pinned while they are mapped */
+    IOReturn rc = readPhysLocked(gpa, dst, len);
     IORWLockUnlock(fRw);
     return rc;
 }
@@ -443,15 +458,9 @@ IOReturn com_overlorddev_RyzenHVVmShared::unmap(uint64_t gpa, uint64_t size)
 
     kickAll();
     IORWLockWrite(fRw);
-    for (uint64_t off = 0; off < size; off += 4096) {
-        void *owner = fNpt.unmap(gpa + off);
-        if (owner) {
-            fPagesMapped--;
-            RHV_STAT_ADD(vmPagesMapped, -1);
-            dropPage(static_cast<Backing *>(owner));
-        }
-    }
-    IORWLockUnlock(fRw);   /* the TLB is flushed on every VMRUN, see run() */
+    fNpt.unmapRange(gpa, size, &releaseOwnerN, this);
+    __atomic_add_fetch(&fTlbGen, 1, __ATOMIC_RELEASE);
+    IORWLockUnlock(fRw);
 
     RHV_STAT_INC(vmUnmaps);
     return kIOReturnSuccess;
@@ -466,17 +475,17 @@ IOReturn com_overlorddev_RyzenHVVmShared::protect(uint64_t gpa, uint64_t size, u
 
     kickAll();
     IORWLockWrite(fRw);
+    rhv::npt::Status st = fNpt.protectRange(gpa, size, perm);
     IOReturn rc = kIOReturnSuccess;
-    for (uint64_t off = 0; off < size; off += 4096) {
-        if (!fNpt.isMapped(gpa + off)) {
-            rc = kIOReturnNotFound;   /* check everything first so a failure changes nothing */
-            break;
-        }
-    }
-    if (rc == kIOReturnSuccess) {
-        for (uint64_t off = 0; off < size; off += 4096)
-            fNpt.protect(gpa + off, perm);
+    if (st == rhv::npt::OK) {
+        __atomic_add_fetch(&fTlbGen, 1, __ATOMIC_RELEASE);
         RHV_STAT_INC(vmProtects);
+    } else if (st == rhv::npt::NOT_MAPPED) {
+        rc = kIOReturnNotFound;
+    } else if (st == rhv::npt::NO_MEMORY) {
+        rc = kIOReturnNoMemory;
+    } else {
+        rc = kIOReturnBadArgument;
     }
     IORWLockUnlock(fRw);
     return rc;
@@ -538,6 +547,8 @@ com_overlorddev_RyzenHVVm *com_overlorddev_RyzenHVVm::create(const RHVInfo &info
         *err = arc;
         return nullptr;
     }
+    vm->fMaxAsids    = info.numAsids;
+    vm->fSvmFeatures = info.svmFeatures;
     if (!vm->setup(flags)) {
         vm->release();
         *err = kIOReturnNoMemory;
@@ -572,7 +583,13 @@ bool com_overlorddev_RyzenHVVm::init()
     fFpuSize       = 0;
     fKick          = 0;
     fHasTscAux     = false;
+    fHasXsaveOpt   = false;
+    fVmrunCount    = 0;
     fRunCpu        = -1;
+    fMaxAsids      = 2;
+    fSvmFeatures   = 0;
+    fAsid.reset();
+    fNeedTlbFlush  = 0;
     fFirstRun    = true;
     fHaveNextRip = false;
 
@@ -621,6 +638,9 @@ bool com_overlorddev_RyzenHVVm::setup(uint32_t flags)
         uint32_t r[4];
         rhv_cpuid(0xD, 0, r);
         fXcr0Supported = ((uint64_t)r[3] << 32) | r[0];
+        uint32_t r1[4];
+        rhv_cpuid(0xD, 1, r1);
+        fHasXsaveOpt = (r1[0] & 1u) != 0;
         fFpuSize       = r[1];
         if (fFpuSize < rhv::fpu::kHeaderEnd || fFpuSize > RHV_FPU_AREA_MAX) {
             RHV_ERR("VM: XSAVE area of %u bytes is not supported (limit %u)", fFpuSize, RHV_FPU_AREA_MAX);
@@ -660,6 +680,38 @@ IOReturn com_overlorddev_RyzenHVVm::unmap(uint64_t gpa, uint64_t size)
 IOReturn com_overlorddev_RyzenHVVm::protect(uint64_t gpa, uint64_t size, uint32_t flags)
 {
     return fShared->protect(gpa, size, flags);
+}
+
+IOReturn com_overlorddev_RyzenHVVm::setShared(com_overlorddev_RyzenHVVmShared *next)
+{
+    if (!next)
+        return kIOReturnBadArgument;
+    IOLockLock(fLock);
+    if (next == fShared) {
+        IOLockUnlock(fLock);
+        return kIOReturnSuccess;
+    }
+    uint32_t newIdx = 0;
+    IOReturn rc = next->attach(this, &newIdx);
+    if (rc != kIOReturnSuccess) {
+        IOLockUnlock(fLock);
+        return rc;
+    }
+    next->retain();
+    com_overlorddev_RyzenHVVmShared *old = fShared;
+    fShared = next;
+    fIndex  = newIdx;
+    if (fVmcb.va) {
+        Vmcb *v = (Vmcb *)fVmcb.va;
+        v->control.nestedCr3 = fShared->npt().rootPa();
+    }
+    fAsid.needFlush = true;
+    IOLockUnlock(fLock);
+    if (old) {
+        old->detach(this);
+        old->release();
+    }
+    return kIOReturnSuccess;
 }
 
 /* Real-mode reset state. Caller holds the lock (or is still constructing). */
@@ -708,6 +760,8 @@ void com_overlorddev_RyzenHVVm::resetLocked(uint16_t cs, uint16_t ip)
     s.rax    = 0;
     s.gPat   = kGuestPat;
 
+    fAsid.reset();
+    __atomic_store_n(&fNeedTlbFlush, 0, __ATOMIC_RELEASE);
     fHaveNextRip = false;
     fVmcs.reset();
     if (fGuestFpu.va) {
@@ -821,7 +875,7 @@ void com_overlorddev_RyzenHVVm::kick()
         mp_cpus_call(1ull << cpu, 2 /* NOSYNC */, kickAction, nullptr);
 }
 
-IOReturn com_overlorddev_RyzenHVVm::run(bool skipInstruction, RHVExit *out)
+IOReturn com_overlorddev_RyzenHVVm::run(bool skipInstruction, RHVExit *out, uint64_t userDeadline)
 {
     IOReturn rc = kIOReturnSuccess;
     Vmcb *v = (Vmcb *)fVmcb.va;
@@ -847,14 +901,17 @@ IOReturn com_overlorddev_RyzenHVVm::run(bool skipInstruction, RHVExit *out)
     }
 
     if (fVmx)
-        fVmcs.applyControls();      /* controls and event injection the client set through the VMCS */
+        fVmcs.applyControls(fSvmFeatures);  /* controls, pause filter, and event injection */
 
     uint64_t sliceAbs = 0;
     nanoseconds_to_absolutetime(kTimesliceNs, &sliceAbs);
-    uint64_t deadline = mach_absolute_time() + sliceAbs;
+    const uint64_t sliceDeadline = mach_absolute_time() + sliceAbs;
+    const bool hasUserDeadline = userDeadline != ~0ull;
+    const uint64_t deadline = (hasUserDeadline && userDeadline < sliceDeadline) ? userDeadline : sliceDeadline;
     uint64_t code = 0;
     bool timeslice = false;
-    uint32_t syntheticReason = 0;       /* VMX exit reason to report instead of an external interrupt (TPR below threshold) */
+    uint32_t syntheticReason = 0;       /* VMX exit reason to report instead of an external interrupt (TPR, deadline, VMCALL) */
+    uint32_t syntheticInstrLen = 0;
     /*
      * An event waiting to go in (the client's injection, or one whose delivery a host interrupt cut short) when we
      * leave without having run the guest long enough to deliver it. It goes back to the client as IDT-vectoring
@@ -881,15 +938,29 @@ IOReturn com_overlorddev_RyzenHVVm::run(bool skipInstruction, RHVExit *out)
 
     bool rescanned  = false;          /* CPUs that came online after the kext started: look for them once per run */
     bool needRescan = false;
+    /*
+     * VMCB clean bits (AMD APM Vol. 2, Table 15-3): fresh run() always starts all-dirty (0)
+     * because the client may have edited any VMCB/VMCS field. Inner-loop re-entries (host
+     * INTR/NMI, CR8 shadow, #UD reinject) reuse unchanged VMCB groups on the same pCPU.
+     */
+    const uint32_t kInnerLoopClean = CLEAN_IOPM | CLEAN_ASID | CLEAN_TPR | CLEAN_NP |
+                                     CLEAN_CRX | CLEAN_DRX | CLEAN_DT | CLEAN_SEG | CLEAN_LBR;
+    uint32_t nextClean = 0;
 
     for (;;) {
         if (needRescan) {             /* outside the page-table lock and with interrupts on: it runs a rendezvous and may allocate */
             needRescan = false;
             svm::rescan();
         }
-        if (fKick) {                  /* hv_vcpu_interrupt from another thread */
+        if (hasUserDeadline && mach_absolute_time() >= userDeadline && !injectionWaiting()) {
+            timeslice = true;
+            syntheticReason = rhv::vmx::VMX_PREEMPTION_TIMER;
+            takePendingEvent();
+            break;
+        }
+        if (fKick || hv_ast_pending()) {    /* hv_vcpu_interrupt or pending scheduler/signal AST */
             if (injectionWaiting()) {
-                deferrals++;          /* enter first; the flag stays set and ends the run right after the delivery */
+                deferrals++;                /* enter first; the flag stays set and ends the run right after the delivery */
             } else {
                 fKick = 0;
                 timeslice = true;
@@ -913,9 +984,8 @@ IOReturn com_overlorddev_RyzenHVVm::run(bool skipInstruction, RHVExit *out)
             break;
         }
 
+        const uint64_t sharedTlbGen = fShared->tlbGen();
         v->control.exitCode = 0;
-        v->control.tlbCtl   = TLB_FLUSH_ALL;
-        v->control.clean    = 0;      /* every field is dirty, we never use clean bits yet */
 
         uint64_t hostCr2;
         __asm__ volatile("movq %%cr2, %0" : "=r"(hostCr2));   /* guest page faults can overwrite it */
@@ -985,7 +1055,17 @@ IOReturn com_overlorddev_RyzenHVVm::run(bool skipInstruction, RHVExit *out)
             rc = kIOReturnUnsupported;
             break;
         }
-        rhv::fpu::xsave(fHostFpu.va, hostX);
+        const uint64_t runIdx = fVmrunCount++;
+#ifdef RHV_DEBUG
+        const bool checkFpu = true;
+#else
+        const bool checkFpu = (runIdx < 64) || ((runIdx & 0xFFFu) == 0);
+#endif
+        /* Use XSAVEOPT on the fast path; on self-check runs use plain XSAVE so legacyEqual() compares full bytes. */
+        if (fHasXsaveOpt && !checkFpu)
+            rhv::fpu::xsaveopt(fHostFpu.va, hostX);
+        else
+            rhv::fpu::xsave(fHostFpu.va, hostX);
         if (guestX != hostX)
             rhv::fpu::xsetbv0(guestX);
         rhv::fpu::xrstor(fGuestFpu.va, guestX);
@@ -1011,8 +1091,46 @@ IOReturn com_overlorddev_RyzenHVVm::run(bool skipInstruction, RHVExit *out)
             rhv_wrmsr(rhv::msr::MSR_TSC_AUX, fVmcs.tscAux());
         }
 
+        /* Per-pCPU ASID allocation & selective TLB flush (interrupts are off on runCpu). */
+        if (__atomic_exchange_n(&fNeedTlbFlush, 0, __ATOMIC_ACQ_REL))
+            fAsid.needFlush = true;
+        const bool flushByAsid = (fSvmFeatures & RHV_SVM_FEAT_FLUSH_BY_ASID) != 0;
+        const rhv::asid::PrepareResult asidRes =
+            gAsidPool.prepare(runCpu, fMaxAsids, flushByAsid, svm::asidEpoch(), sharedTlbGen, svmFix > 0, &fAsid);
+        v->control.asid   = asidRes.asid;
+        v->control.tlbCtl = asidRes.tlbCtl;
+        if (!(fSvmFeatures & RHV_SVM_FEAT_VMCB_CLEAN) || asidRes.migrated || svmFix > 0 ||
+            asidRes.tlbCtl == TLB_FLUSH_ALL) {
+            nextClean = 0;
+        } else if (asidRes.asidChanged) {
+            nextClean &= ~CLEAN_ASID;
+        }
+        /* Hardware LBR/DEBUGCTL virtualization: AMD SVM only context-switches IA32_DEBUGCTL when LBR_VIRT is set. */
+        if (fSvmFeatures & RHV_SVM_FEAT_LBRV) {
+            const uint64_t oldExt = v->control.virtExt;
+            const uint64_t newExt = v->save.dbgctl ? (oldExt | VIRT_EXT_LBR_VIRT) : (oldExt & ~VIRT_EXT_LBR_VIRT);
+            if (newExt != oldExt) {
+                v->control.virtExt = newExt;
+                nextClean &= ~CLEAN_LBR;
+            }
+        }
+
+        v->control.clean = nextClean;
+
+        const uint32_t clientExc = v->control.interceptExc;
+        if (fVmx)
+            v->control.interceptExc = clientExc | (1u << 6);   /* catch #UD so Intel VMCALL (0F 01 C1) can be translated */
         rhv_svm_vmrun(&fGprs, fVmcb.pa, fHostVmcb.pa);
         fRunCpu = -1;
+        if (fVmx)
+            v->control.interceptExc = clientExc;
+        code = v->control.exitCode;
+        if (code == EXIT_INVALID) {
+            gAsidPool.rollbackInvalid(runCpu, asidRes, &fAsid);
+            nextClean = 0;
+        } else {
+            v->control.tlbCtl = TLB_DO_NOTHING;
+        }
 
         if (fVmx && fHasTscAux) {
             fVmcs.setTscAux(rhv_rdmsr(rhv::msr::MSR_TSC_AUX));
@@ -1027,14 +1145,20 @@ IOReturn com_overlorddev_RyzenHVVm::run(bool skipInstruction, RHVExit *out)
             rhv_write_dr(3, hostDr[3]); rhv_write_dr(6, hostDr[4]); rhv_write_dr(7, hostDr[5]);
         }
 
+        /* Plain XSAVE for guest state so getFpu() always sees fresh legacy bytes even for init-state banks. */
         rhv::fpu::xsave(fGuestFpu.va, guestX);
         if (guestX != hostX)
             rhv::fpu::xsetbv0(hostX);
         rhv::fpu::xrstor(fHostFpu.va, hostX);
-        /* Self-check: the host state must be bit for bit what it was (this code uses no SSE of its own). */
-        rhv::fpu::xsave(fScratchFpu.va, hostX);
-        if (!rhv::fpu::legacyEqual((const uint8_t *)fHostFpu.va, (const uint8_t *)fScratchFpu.va))
-            RHV_STAT_INC(vmFpuMismatches);
+        /*
+         * Self-check: verify host x87/SSE state survived bit-for-bit. Always checked on debug builds,
+         * and sampled on the first 64 VMRUNs + every 4096th VMRUN on release builds to keep the hot path lean.
+         */
+        if (checkFpu) {
+            rhv::fpu::xsave(fScratchFpu.va, hostX);
+            if (!rhv::fpu::legacyEqual((const uint8_t *)fHostFpu.va, (const uint8_t *)fScratchFpu.va))
+                RHV_STAT_INC(vmFpuMismatches);
+        }
         rhv::fpu::restoreTs(wasTs);
 
         __asm__ volatile("movq %0, %%cr2" : : "r"(hostCr2));
@@ -1060,21 +1184,67 @@ IOReturn com_overlorddev_RyzenHVVm::run(bool skipInstruction, RHVExit *out)
          */
         if (fVmx && (code == 0x80 || (code >= 0x82 && code <= 0x86))) {
             v->control.eventInj = (1u << 31) | (3u << 8) | 6;
+            nextClean = kInnerLoopClean;
             continue;
+        }
+
+        /*
+         * Intel VMCALL (0F 01 C1) raises #UD (0x46) on AMD SVM hardware (used by macOS ApplePV guests and Hyper-V/KVM
+         * guests). Read the 3 instruction bytes at guest CS:RIP; if 0F 01 C1, report VMX_VMCALL (18, instrLen = 3).
+         * Otherwise reinject #UD when the client did not ask to intercept vector 6.
+         */
+        if (fVmx && code == 0x46) {
+            const bool is64 = ((v->save.efer & (1ull << 10)) != 0) && ((v->save.cs.attrib & (1u << 9)) != 0);
+            const uint64_t linIp = is64 ? v->save.rip : (v->save.cs.base + (v->save.rip & 0xFFFFFFFFull));
+            auto readPhysCb = [&](uint64_t gpa, void *dst, size_t len) -> bool {
+                return fShared->readPhysLocked(gpa, dst, len) == kIOReturnSuccess;
+            };
+            uint8_t op[3] = { 0, 0, 0 };
+            bool readOk = true;
+            for (unsigned bi = 0; bi < 3; bi++) {
+                uint64_t gpa = 0;
+                if (!rhv::vmx::guestLinearToPhys(linIp + bi, v->save.cr0, v->save.cr3, v->save.cr4, v->save.efer, readPhysCb, &gpa) ||
+                    fShared->readPhysLocked(gpa, &op[bi], 1) != kIOReturnSuccess) {
+                    readOk = false;
+                    break;
+                }
+            }
+            if (readOk && rhv::vmx::isIntelVmcall(op)) {
+                timeslice = true;
+                syntheticReason = rhv::vmx::VMX_VMCALL;
+                syntheticInstrLen = 3;
+                takePendingEvent();
+                break;
+            }
+            if ((clientExc & (1u << 6)) == 0) {
+                v->control.eventInj = (1u << 31) | (3u << 8) | 6;
+                nextClean = kInnerLoopClean;
+                continue;
+            }
         }
 
         if (code == EXIT_INTR || code == EXIT_NMI) {
             /* An event that was being delivered when the host interrupt came in must be injected again. */
             if (v->control.exitIntInfo & (1u << 31)) {
-                v->control.eventInj    = v->control.exitIntInfo;
+                v->control.eventInj    = sanitizeEventInj(v->control.exitIntInfo);
                 v->control.eventInjErr = v->control.exitIntInfoErr;
             }
-            /* The host needed the CPU. It has it now; run on unless the slice is over. */
-            if (mach_absolute_time() >= deadline && !injectionWaiting()) {
-                timeslice = true;
-                takePendingEvent();
-                break;
+            /* The host needed the CPU. It has it now; run on unless the deadline, slice, or an AST fired. */
+            const uint64_t now = mach_absolute_time();
+            if (!injectionWaiting()) {
+                if (hasUserDeadline && now >= userDeadline) {
+                    timeslice = true;
+                    syntheticReason = rhv::vmx::VMX_PREEMPTION_TIMER;
+                    takePendingEvent();
+                    break;
+                }
+                if (now >= deadline || hv_ast_pending()) {
+                    timeslice = true;
+                    takePendingEvent();
+                    break;
+                }
             }
+            nextClean = kInnerLoopClean;
             continue;
         }
 
@@ -1108,7 +1278,7 @@ IOReturn com_overlorddev_RyzenHVVm::run(bool skipInstruction, RHVExit *out)
                 v->control.intCtl = (v->control.intCtl & ~0xFFu) | (uint32_t)val;
                 v->save.rip       = v->control.nextRip;
                 if (v->control.exitIntInfo & (1u << 31)) {  /* an event that was being delivered goes in again */
-                    v->control.eventInj    = v->control.exitIntInfo;
+                    v->control.eventInj    = sanitizeEventInj(v->control.exitIntInfo);
                     v->control.eventInjErr = v->control.exitIntInfoErr;
                 }
                 if (val < fVmcs.tprThreshold()) {
@@ -1117,11 +1287,21 @@ IOReturn com_overlorddev_RyzenHVVm::run(bool skipInstruction, RHVExit *out)
                     takePendingEvent();
                     break;
                 }
-                if (mach_absolute_time() >= deadline && !injectionWaiting()) {
-                    timeslice = true;
-                    takePendingEvent();
-                    break;
+                const uint64_t now = mach_absolute_time();
+                if (!injectionWaiting()) {
+                    if (hasUserDeadline && now >= userDeadline) {
+                        timeslice = true;
+                        syntheticReason = rhv::vmx::VMX_PREEMPTION_TIMER;
+                        takePendingEvent();
+                        break;
+                    }
+                    if (now >= deadline || hv_ast_pending()) {
+                        timeslice = true;
+                        takePendingEvent();
+                        break;
+                    }
                 }
+                nextClean = kInnerLoopClean & ~CLEAN_TPR;
                 continue;
             }
         }
@@ -1132,9 +1312,9 @@ IOReturn com_overlorddev_RyzenHVVm::run(bool skipInstruction, RHVExit *out)
         bool vmxTranslated = false;
         bzero(out, sizeof(*out));
         if (timeslice) {
-            out->reason = RHV_EXIT_TIMESLICE;
+            out->reason = (syntheticReason == rhv::vmx::VMX_VMCALL) ? RHV_EXIT_VMMCALL : RHV_EXIT_TIMESLICE;
             if (fVmx)
-                fVmcs.recordSynthetic(syntheticReason ? syntheticReason : rhv::vmx::VMX_EXT_INTR, carryInfo, carryErr);
+                fVmcs.recordSynthetic(syntheticReason ? syntheticReason : rhv::vmx::VMX_EXT_INTR, carryInfo, carryErr, syntheticInstrLen);
         } else {
             out->reason   = classify(code);
             if (out->reason == RHV_EXIT_NPF)
@@ -1224,6 +1404,25 @@ IOReturn com_overlorddev_RyzenHVVm::msrOp(uint32_t op, uint32_t msrNum, uint64_t
     return rc;
 }
 
+IOReturn com_overlorddev_RyzenHVVm::setMsrAccess(uint32_t msrNum, uint32_t access)
+{
+    using namespace rhv::msr;
+    if (!fVmx)
+        return kIOReturnUnsupported;
+    Info mi = info(msrNum);
+    if (mi.kind == K_UNKNOWN)
+        return kIOReturnBadArgument;
+    const bool allowRead  = (access & 1u) != 0;
+    const bool allowWrite = (access & 2u) != 0;
+    /* EFER must always trap writes (SVME must stay set); TSC writes must trap so tscOffset stays consistent. */
+    if (allowWrite && (mi.kind == K_EFER || mi.kind == K_TSC))
+        return kIOReturnBadArgument;
+    IOLockLock(fLock);
+    bool ok = setAccess((uint8_t *)fMsrpm.va, msrNum, allowRead, allowWrite);
+    IOLockUnlock(fLock);
+    return ok ? kIOReturnSuccess : kIOReturnBadArgument;
+}
+
 IOReturn com_overlorddev_RyzenHVVm::getFpu(RHVFpuState *out)
 {
     bzero(out, sizeof(*out));
@@ -1277,7 +1476,7 @@ IOReturn com_overlorddev_RyzenHVVm::vmcsReadMany(const RHVReadMany *in, RHVReadM
     return kIOReturnSuccess;
 }
 
-IOReturn com_overlorddev_RyzenHVVm::runEx(const RHVRunIn *in, RHVRunOut *out)
+IOReturn com_overlorddev_RyzenHVVm::runEx(const RHVRunIn *in, RHVRunOut *out, uint64_t userDeadline)
 {
     bzero(out, sizeof(*out));
     if (in->nWrites > RHV_RUN_MAX_WRITES)
@@ -1297,7 +1496,7 @@ IOReturn com_overlorddev_RyzenHVVm::runEx(const RHVRunIn *in, RHVRunOut *out)
         }
     }
     if (!(in->flags & RHV_RUN_NO_RUN)) {
-        rc = run((in->flags & RHV_RUN_SKIP) != 0, &out->exit);
+        rc = run((in->flags & RHV_RUN_SKIP) != 0, &out->exit, userDeadline);
         if (rc != kIOReturnSuccess)
             return rc;
     }

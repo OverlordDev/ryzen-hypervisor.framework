@@ -201,8 +201,41 @@ static const uint32_t INT_CTL_V_INTR_MASKING = 1u << 24;
 /* control.nestedCtl */
 static const uint64_t NESTED_CTL_NP_ENABLE = 1ull << 0;
 
-/* control.tlbCtl */
-enum : uint8_t { TLB_DO_NOTHING = 0, TLB_FLUSH_ALL = 1 };
+/* control.virtExt (AMD APM Vol. 2, Table 15-1) */
+static const uint64_t VIRT_EXT_LBR_VIRT       = 1ull << 0;
+static const uint64_t VIRT_EXT_VMLOAD_VMSAVE  = 1ull << 1;
+
+/* control.tlbCtl (AMD APM Vol. 2, Table 15-1) */
+enum : uint8_t {
+    TLB_DO_NOTHING       = 0,
+    TLB_FLUSH_ALL        = 1,
+    TLB_FLUSH_ASID       = 3,   /* requires CPUID 0x8000000A EDX[6] FlushByAsid */
+    TLB_FLUSH_ASID_LOCAL = 7
+};
+
+/* control.clean bitmasks (AMD APM Vol. 2, Table 15-3; requires CPUID 0x8000000A EDX[5] VmcbClean) */
+enum : uint32_t {
+    CLEAN_INTERCEPTS = 1u << 0,   /* intercepts, TSC offset, pause filter */
+    CLEAN_IOPM       = 1u << 1,   /* IOPM_BASE_PA, MSRPM_BASE_PA */
+    CLEAN_ASID       = 1u << 2,   /* ASID */
+    CLEAN_TPR        = 1u << 3,   /* V_TPR, V_IRQ, V_INTR_PRIO, V_IGN_TPR, V_INTR_MASKING, V_INTR_VECTOR */
+    CLEAN_NP         = 1u << 4,   /* NP_ENABLE, N_CR3, G_PAT */
+    CLEAN_CRX        = 1u << 5,   /* CR0, CR3, CR4, EFER */
+    CLEAN_DRX        = 1u << 6,   /* DR6, DR7 */
+    CLEAN_DT         = 1u << 7,   /* GDTR, IDTR */
+    CLEAN_SEG        = 1u << 8,   /* CS, DS, ES, SS, CPL */
+    CLEAN_CR2        = 1u << 9,   /* CR2 */
+    CLEAN_LBR        = 1u << 10,  /* DBGCTL, BR_FROM/TO, LASTEXCP_FROM/TO */
+    CLEAN_AVIC       = 1u << 11,  /* AVIC APIC_BAR / backing / tables */
+    CLEAN_CET        = 1u << 12   /* S_CET, SSP, ISST_ADDR */
+};
+
+/*
+ * Valid bits in EVENTINJ / EXITINTINFO (AMD APM Vol. 2, Table 15-19):
+ *   7:0 vector, 10:8 type, 11 EV, 31 valid. Bits 30:12 are reserved (MBZ for EVENTINJ).
+ */
+static const uint32_t EVENTINJ_VALID_MASK = 0x80000FFFu;
+static inline uint32_t sanitizeEventInj(uint32_t info) { return info & EVENTINJ_VALID_MASK; }
 
 /* SVM exit codes the kernel itself cares about (users get the raw value too). */
 enum : uint64_t {

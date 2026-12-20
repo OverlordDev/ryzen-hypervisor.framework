@@ -100,6 +100,14 @@ static const uint64_t EFER_LMA = 1ull << 10;
 static const uint32_t INT_CTL_V_IRQ = 1u << 8;
 static const uint32_t INT_CTL_V_IGN_TPR = 1u << 20;
 
+/* CPUID Fn8000_000A EDX feature bits used by applyControls() (matches RHV_SVM_FEAT_*). */
+static const uint32_t kSvmFeatPauseFilter = 1u << 10;
+static const uint32_t kSvmFeatPauseThresh = 1u << 12;
+
+/* Default AMD SVM pause-filter tuning (matches KVM defaults for Ryzen spinlock workloads). */
+static const uint16_t kPauseFilterCount  = 3000;
+static const uint16_t kPauseFilterThresh = 128;
+
 enum Result { R_OK = 0, R_INVALID_FIELD, R_READ_ONLY };
 
 /*
@@ -241,7 +249,7 @@ public:
      * Turns the control fields into VMCB intercepts and event injection. Call right before every VMRUN.
      * Intercepts the host needs to stay in control are always on, whatever the client asked for.
      */
-    void applyControls()
+    void applyControls(uint32_t svmFeatures = 0)
     {
         using namespace rhv::vmcb;
         Control &c = fVmcb->control;
@@ -261,7 +269,16 @@ public:
             v3 |= V3_RDTSC;
             v4 |= V4_RDTSCP_BIT;
         }
-        if (cpu & CPU_PAUSE_EXIT)   v3 |= V3_PAUSE;
+        if (cpu & CPU_PAUSE_EXIT) {
+            v3 |= V3_PAUSE;
+            c.pauseFilterCount  = (svmFeatures & kSvmFeatPauseFilter) ? kPauseFilterCount : 0;
+            c.pauseFilterThresh = ((svmFeatures & kSvmFeatPauseFilter) && (svmFeatures & kSvmFeatPauseThresh))
+                                      ? kPauseFilterThresh
+                                      : 0;
+        } else {
+            c.pauseFilterCount  = 0;
+            c.pauseFilterThresh = 0;
+        }
         v3 |= V3_IOIO;      /* Hypervisor.framework always hands port I/O to the client, whatever CPU_BASED says */
         v3 |= V3_MSR;                                              /* all MSRs exit; see Vm::fMsrpm for native ones */
         if (cpu & CPU_MWAIT_EXIT)   v4 |= V4_MWAIT;
@@ -342,9 +359,19 @@ public:
         set(F_RO_IRQ_INFO, out.intrInfo);
         set(F_RO_IRQ_ERROR, out.intrError);
         set(F_RO_GUEST_PHYS, out.gpa);
-        /* Interrupted event delivery: SVM's EXITINTINFO has the same layout as VMX's IDT-vectoring information. */
-        set(F_RO_IDT_INFO, fVmcb->control.exitIntInfo);
+        /*
+         * Interrupted event delivery: SVM's EXITINTINFO matches VMX's IDT-vectoring layout once reserved bits
+         * (30:12, including bit 12 NMI-unblocking) are cleared. When NMI delivery (type 2) was interrupted,
+         * clear NMI blocking (bit 3) in guest interruptibility state so the client can cleanly reinject it.
+         */
+        const uint32_t idtInfo = rhv::vmcb::sanitizeEventInj(fVmcb->control.exitIntInfo);
+        set(F_RO_IDT_INFO, idtInfo);
         set(F_RO_IDT_ERROR, fVmcb->control.exitIntInfoErr);
+        if ((idtInfo & (1u << 31)) && (((idtInfo >> 8) & 7u) == 2u)) {
+            int igIdx = fieldIndex(F_GUEST_INTERRUPTIBILITY);
+            if (igIdx >= 0)
+                fShadow[igIdx] &= ~8ull;
+        }
         return true;
     }
 
@@ -402,11 +429,11 @@ public:
      * without it the interrupt is lost (QEMU's APIC then keeps it "in service" and blocks every lower vector). 0 when
      * there is none: the field must not keep the previous exit's value either.
      */
-    void recordSynthetic(uint32_t reason, uint32_t idtInfo = 0, uint32_t idtError = 0)
+    void recordSynthetic(uint32_t reason, uint32_t idtInfo = 0, uint32_t idtError = 0, uint32_t instrLen = 0)
     {
         set(F_RO_EXIT_REASON, reason);
         set(F_RO_QUALIFICATION, 0);
-        set(F_RO_INSTR_LEN, 0);
+        set(F_RO_INSTR_LEN, instrLen);
         set(F_RO_IRQ_INFO, 0);
         set(F_RO_IRQ_ERROR, 0);
         set(F_RO_IDT_INFO, idtInfo);

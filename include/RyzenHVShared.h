@@ -18,8 +18,8 @@ extern "C" {
 #define RHV_ABI_VERSION 11
 #define RHV_SERVICE_NAME "com_overlorddev_RyzenHV"
 #define RHV_MAX_CPUS 64
-/* Largest number of vCPUs in one VM. */
-#define RHV_MAX_VCPUS_PER_VM 16
+/* Largest number of vCPUs in one VM (matches AppleHV's 64-vCPU / 64-bit interrupt mask limit). */
+#define RHV_MAX_VCPUS_PER_VM 64
 
 /*
  * IOUserClient selectors. Add new ones at the end.
