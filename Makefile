@@ -23,6 +23,8 @@ test: | $(BUILD)
 	$(BUILD)/host_test
 	$(CXX) -std=c++17 -Wall -Wextra -Werror -o $(BUILD)/vmcb_layout tests/vmcb_layout.cpp
 	$(BUILD)/vmcb_layout
+	$(CXX) -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -g -o $(BUILD)/asid_test tests/asid_test.cpp
+	$(BUILD)/asid_test
 	$(CXX) -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -g -o $(BUILD)/npt_test tests/npt_test.cpp
 	$(BUILD)/npt_test
 	$(CXX) -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -g -o $(BUILD)/vmx_map_test tests/vmx_map_test.cpp
@@ -55,6 +57,9 @@ tools: | $(BUILD)
 	$(CC) -arch x86_64 -Wall -Wextra -Wno-nullability-completeness -O2 -o $(BUILD)/hvf-ro-map-test tools/hvf-ro-map-test/main.c \
 		-framework Hypervisor
 	codesign -s - --force --entitlements tools/hvf-ro-map-test/hypervisor.entitlements $(BUILD)/hvf-ro-map-test
+	$(CC) -arch x86_64 -Wall -Wextra -Wno-nullability-completeness -Wno-deprecated-declarations -O2 -o $(BUILD)/hvf-e2e-test tools/hvf-e2e-test/main.c \
+		-framework Hypervisor
+	codesign -s - --force --entitlements tools/hvf-ro-map-test/hypervisor.entitlements $(BUILD)/hvf-e2e-test
 
 SHIM_SRC := shim/hv_shim.c shim/rhv_core.c shim/rhv_iokit.c shim/rhv_patch.c
 

@@ -57,6 +57,13 @@ SYM(rhv_svm_vmrun):
     pushq   %rdx                /*  0(%rsp) = host VMCB pa   */
 
     clgi
+    /*
+     * V_INTR_MASKING makes the host's RFLAGS.IF decide whether a physical interrupt takes the CPU
+     * out of the guest. Set IF right after CLGI (while GIF=0 keeps host IRQs masked) rather than
+     * immediately before VMRUN: on AMD CPUs, STI directly before VMRUN can bleed its 1-instruction
+     * interrupt shadow into guest state if an injected event causes a #VMEXIT during delivery.
+     */
+    sti
 
     movq    0(%rsp), %rax
     vmsave  %rax                /* host FS/GS/TR/LDTR/KernelGSBase/SYSCALL MSRs -> host VMCB */
@@ -80,14 +87,6 @@ SYM(rhv_svm_vmrun):
     movq    G_RDI(%rdi), %rdi   /* last: rdi was our pointer */
 
     movq    8(%rsp), %rax
-    /*
-     * V_INTR_MASKING makes the HOST's EFLAGS.IF decide whether a physical interrupt takes the CPU out of the
-     * guest. The caller runs with IF=0, so without this a guest would run with host interrupts blocked on this
-     * core: no timer, no TLB-shootdown IPIs, no 10 ms time slice, a guest loop would hang the machine.
-     * GIF is 0 (CLGI above) so nothing is delivered before VMRUN, and the one-instruction interrupt shadow of
-     * STI covers VMRUN itself. The exit puts us back at GIF=0, and the CLI below restores the caller's IF=0.
-     */
-    sti
     vmrun   %rax
     cli
 

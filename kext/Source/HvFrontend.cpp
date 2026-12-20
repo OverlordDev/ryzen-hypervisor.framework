@@ -165,13 +165,26 @@ struct HvVcpu {
     uint8_t  managedIdx[256];  /* position in the list -> MSR cache index, 0 = a hole */
     uint64_t applied[144];     /* the last value handed to the core for each MSR cache index */
     uint8_t  appliedKnown[144];
+    uint32_t spaceId;          /* active address space index (0 = default space) */
+    uint64_t vcpuFlags;        /* flags passed to hv_vcpu_create (bit 1 = HV_VCPU_ENABLE_TSC_RELATIVE) */
+    uint64_t tscOffset;        /* current guest TSC offset mirrored to rw+0xc70 for hv_vcpu_read_msr(IA32_TSC) */
+    volatile uint8_t drVolatile; /* set by hv_callbacks.volatile_state(HV_DEBUG_STATE) */
 };
+constexpr unsigned kMaxSpaces = 64;
+constexpr unsigned kMaxActiveVms = 64;
+
 struct HvVm {
     IOLock *lock;
     IOBufferMemoryDescriptor *md[3];   /* rw, ro, commpage */
     IOMemoryMap *map[3];
     uint8_t *kva[3];
-    com_overlorddev_RyzenHVVmShared *shared;   /* the nested page tables and the guest memory pinned from the client */
+    com_overlorddev_RyzenHVVmShared *shared;              /* default address space (spaces[0]) */
+    com_overlorddev_RyzenHVVmShared *spaces[kMaxSpaces];  /* per-VM NPT spaces (hv_vm_space_*) */
+    uint32_t spaceRef[kMaxSpaces];                        /* number of vCPUs currently attached to each space */
+    uint32_t nSpaces;
+    hv_ion_grp_t *ionGrp;                                 /* XNU kernel IO notifier group (hv_vm_add_pio_notifier) */
+    volatile SInt32 ionCount;
+    int      activeSlot;                                  /* index in gActiveVms[], -1 if none */
     uint32_t fpStride;                         /* bytes per vCPU in the two FP-state arrays */
     uint32_t roArrOff;                         /* offset of the per-vCPU 4 KiB pages (managed MSR lists) in the ro area */
     uint64_t tscOffset;                        /* from hv_vm_sync_tsc, handed to vCPUs created later */
@@ -182,6 +195,9 @@ struct HvVm {
     HvVcpu *vcpu[kMaxVcpus];
     uint32_t nVcpus;
 };
+
+/* Lock-free active VM table for interrupt-safe hv_callbacks.suspend / resume commpage clock updates. */
+HvVm *volatile gActiveVms[kMaxActiveVms];
 
 inline uint32_t roundPage(uint32_t v) { return (v + 0xfffu) & ~0xfffu; }
 
@@ -240,6 +256,11 @@ void vmFree(HvVm *vm)
 {
     if (!vm)
         return;
+    if (vm->activeSlot >= 0 && vm->activeSlot < (int)kMaxActiveVms) {
+        gActiveVms[vm->activeSlot] = nullptr;
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        vm->activeSlot = -1;
+    }
     if (gDbgLock) {                                  /* a reader of the guest's memory is not inside while this runs */
         IOLockLock(gDbgLock);
         if (gDbgVm == vm)
@@ -249,15 +270,27 @@ void vmFree(HvVm *vm)
                 gSnap[i].vm = nullptr, gSnap[i].seq = 0;
         IOLockUnlock(gDbgLock);
     }
-    if (vm->shared)
-        vm->shared->release();                       /* unpins everything that is still mapped */
     for (unsigned i = 0; i < kMaxVcpus; i++) {
         if (vm->vcpu[i]) {
             if (vm->vcpu[i]->cpu)
                 vm->vcpu[i]->cpu->release();
             IOFree(vm->vcpu[i], sizeof(HvVcpu));
+            vm->vcpu[i] = nullptr;
         }
     }
+    for (unsigned s = 1; s < kMaxSpaces; s++) {
+        if (vm->spaces[s]) {
+            vm->spaces[s]->release();
+            vm->spaces[s] = nullptr;
+        }
+    }
+    if (vm->shared) {
+        vm->shared->release();                       /* unpins everything that is still mapped in space 0 */
+        vm->shared = nullptr;
+        vm->spaces[0] = nullptr;
+    }
+    if (vm->ionGrp)
+        hv_io_notifier_grp_free(&vm->ionGrp);
     for (int i = 2; i >= 0; i--) {
         if (vm->map[i])
             vm->map[i]->release();
@@ -276,6 +309,7 @@ HvVm *vmCreate(uint64_t *info)
     HvVm *vm = (HvVm *)IOMallocZero(sizeof(HvVm));
     if (!vm)
         return nullptr;
+    vm->activeSlot = -1;
     OSIncrementAtomic(&gLiveVms);                    /* balanced by vmFree, which every failure path below also reaches */
     {
         char pname[32] = {0};
@@ -325,6 +359,16 @@ HvVm *vmCreate(uint64_t *info)
         vmFree(vm);
         return nullptr;
     }
+    vm->spaces[0] = vm->shared;
+    vm->nSpaces = 1;
+    if (hv_io_notifier_grp_alloc(&vm->ionGrp) != KERN_SUCCESS)
+        vm->ionGrp = nullptr;
+    for (unsigned s = 0; s < kMaxActiveVms; s++) {
+        if (__sync_bool_compare_and_swap(&gActiveVms[s], nullptr, vm)) {
+            vm->activeSlot = (int)s;
+            break;
+        }
+    }
 
     bzero(info, kInfoBytes);
     info[0x00 / 8] = kRwFpOff;
@@ -335,6 +379,10 @@ HvVm *vmCreate(uint64_t *info)
     uint64_t caps[17];
     for (unsigned c = 0; c < 17; c++)
         caps[c] = kCaps[c];
+    if (!vm->hyperkit) {
+        caps[0] |= 1ull << (32 + 6);                 /* PINBASED and TRUE_PINBASED: allowed-1 for VMX preemption timer (hv_vcpu_run_until) */
+        caps[6] |= 1ull << (32 + 6);
+    }
     if (gTprShadow && !vm->hyperkit) {
         caps[1] |= 1ull << (32 + 21);                /* PROCBASED and TRUE_PROCBASED: allowed-1 for "use TPR shadow" (the framework does not strip it) */
         caps[7] |= 1ull << (32 + 21);
@@ -455,11 +503,18 @@ kern_return_t tVcpuCreate(void *target, uint64_t arg)
     v->ro = vm->kva[1] + id * kRoSlice;
     bzero(v->rw, kRwSlice);
     bzero(v->ro, kRoSlice);
+    v->vcpuFlags = a.flags;
+    __builtin_memcpy(v->ro + 0x18, &v->vcpuFlags, sizeof(v->vcpuFlags));       /* ro+0x18: vcpu create flags (bit 1 = TSC relative) */
     memset(v->ro + kRoMsrPos, 0xff, rhv::hv::kMsrCacheMax + 1);               /* no MSR is managed yet */
     v->msrPage = vm->kva[1] + vm->roArrOff + id * 0x1000u;
     bzero(v->msrPage, 0x1000);
-    if (vm->tscValid)
+    if (vm->tscValid) {
+        v->tscOffset = vm->tscOffset;
         v->cpu->vmcsWrite(0x2010, vm->tscOffset);      /* a vCPU created after hv_vm_sync_tsc gets the same offset */
+        __builtin_memcpy(v->rw + 0xc70, &v->tscOffset, sizeof(v->tscOffset));
+    }
+    v->spaceId = 0;
+    vm->spaceRef[0]++;
     vm->vcpu[id] = v;
     vm->nVcpus++;
     IOLockUnlock(vm->lock);
@@ -469,6 +524,8 @@ kern_return_t tVcpuCreate(void *target, uint64_t arg)
         IOLockLock(vm->lock);
         vm->vcpu[id] = nullptr;
         vm->nVcpus--;
+        if (vm->spaceRef[0])
+            vm->spaceRef[0]--;
         IOLockUnlock(vm->lock);
         v->cpu->release();
         IOFree(v, sizeof(HvVcpu));
@@ -490,11 +547,18 @@ kern_return_t tVcpuDestroy(void *target, uint64_t arg)
     const unsigned id = v->id;
     hv_set_thread_target(nullptr);
     IOLockLock(vm->lock);
-    vm->vcpu[v->id] = nullptr;
-    vm->nVcpus--;
+    bool owned = (v->id < kMaxVcpus && vm->vcpu[v->id] == v);
+    if (owned) {
+        vm->vcpu[v->id] = nullptr;
+        vm->nVcpus--;
+        if (v->spaceId < kMaxSpaces && vm->spaceRef[v->spaceId])
+            vm->spaceRef[v->spaceId]--;
+    }
     IOLockUnlock(vm->lock);
-    v->cpu->release();
-    IOFree(v, sizeof(HvVcpu));
+    if (owned) {
+        v->cpu->release();
+        IOFree(v, sizeof(HvVcpu));
+    }
     if (logIt) {
         static volatile SInt32 doneLogged;
         if (OSIncrementAtomic(&doneLogged) < 60)
@@ -571,6 +635,8 @@ kern_return_t tSyncSpecial(void *target, uint64_t arg)
     val = 0;
     v->cpu->vmcsRead(0x681a, &val);
     *gprWord(v, R_DR5) = val;
+    if (!hv_get_volatile_state(0))
+        v->drVolatile = 0;
     v->ro[kRoSynced] |= 1;
     return kHvOk;
 }
@@ -614,7 +680,11 @@ kern_return_t tCapWrite(void *target, uint64_t slot)
 kern_return_t tInvalidateTlb(void *target, uint64_t arg)
 {
     note(HV_THREAD_TRAP, 2, arg);
-    return target ? kHvOk : kHvNoDev;
+    HvVcpu *v = static_cast<HvVcpu *>(target);
+    if (!v || !v->cpu)
+        return kHvNoDev;
+    v->cpu->invalidateTlb();
+    return kHvOk;
 }
 
 /* Managed MSRs (thread traps 3 enable, 4 disable, 10 set access): the guest uses the MSR natively; the client reads its value from the
@@ -701,14 +771,30 @@ kern_return_t tDisableManaged(void *target, uint64_t idx)
     return v ? managedOff(v, (unsigned)idx) : kHvNoDev;
 }
 
-/* arg = (access << 32) | cache index; any access means "the guest uses it without exits". */
+/* arg = (access << 32) | cache index; access bit 0 = native read, bit 1 = native write. */
 kern_return_t tSetMsrAccess(void *target, uint64_t arg)
 {
     note(HV_THREAD_TRAP, 10, arg);
     HvVcpu *v = static_cast<HvVcpu *>(target);
     if (!v)
         return kHvNoDev;
-    return (arg >> 32) ? managedOn(v, (unsigned)arg) : managedOff(v, (unsigned)arg);
+    const unsigned idx = (unsigned)(arg & 0xFFFFFFFFu);
+    const uint32_t access = (uint32_t)(arg >> 32);
+    if (access > 3u)
+        return kHvBadArg;
+    if (uint32_t sm = slotMsr(idx))
+        return hvFromIo(v->cpu->setMsrAccess(sm, access));
+    if (idx < 1 || idx > rhv::hv::kMsrCacheMax || !rhv::hv::kMsrOfIdx[idx])
+        return kHvBadArg;
+    if (access == 0)
+        return managedOff(v, idx);
+    /* Ensure the MSR has a managed ro-list entry first (if read/write is enabled), then apply exact split R/W bits. */
+    if (v->ro[kRoMsrPos + idx] == 0xff) {
+        kern_return_t kr = managedOn(v, idx);
+        if (kr != kHvOk)
+            return kr;
+    }
+    return hvFromIo(v->cpu->setMsrAccess(rhv::hv::kMsrOfIdx[idx], access));
 }
 
 /* hv_vm_sync_tsc: the guest sees `tsc` now; every vCPU gets the same offset. */
@@ -724,9 +810,13 @@ kern_return_t tVmSyncTsc(void *target, uint64_t tsc)
     IOLockLock(vm->lock);
     vm->tscOffset = offset;
     vm->tscValid = true;
-    for (unsigned id = 0; id < kMaxVcpus; id++)
-        if (vm->vcpu[id] && vm->vcpu[id]->cpu)
+    for (unsigned id = 0; id < kMaxVcpus; id++) {
+        if (vm->vcpu[id] && vm->vcpu[id]->cpu) {
+            vm->vcpu[id]->tscOffset = offset;
             vm->vcpu[id]->cpu->vmcsWrite(0x2010, offset);
+            __builtin_memcpy(vm->vcpu[id]->rw + 0xc70, &offset, sizeof(offset));
+        }
+    }
     IOLockUnlock(vm->lock);
     return kHvOk;
 }
@@ -920,9 +1010,9 @@ void dbgRecord(HvVcpu *v)
     }
 }
 
-kern_return_t tVcpuRun(void *target, uint64_t arg)
+kern_return_t tVcpuRunImpl(void *target, uint64_t userDeadline, unsigned trapIdx)
 {
-    note(HV_THREAD_TRAP, 0, arg);
+    note(HV_THREAD_TRAP, trapIdx, userDeadline);
     HvVcpu *v = static_cast<HvVcpu *>(target);
     if (!v)
         return kHvNoDev;
@@ -1001,6 +1091,10 @@ kern_return_t tVcpuRun(void *target, uint64_t arg)
                              (unsigned long long)*gprWord(v, R_TPR), (unsigned long long)regs.rflags);
             }
             IOReturn wr = cpu->vmcsWrite(field, *slotWord(v, slot));
+            if (wr == kIOReturnSuccess && field == 0x2010) {
+                v->tscOffset = *slotWord(v, slot);
+                __builtin_memcpy(v->rw + 0xc70, &v->tscOffset, sizeof(v->tscOffset));
+            }
             if (wr != kIOReturnSuccess) {
                 rejected++;
                 static volatile SInt32 logged;
@@ -1041,9 +1135,21 @@ kern_return_t tVcpuRun(void *target, uint64_t arg)
             RHV_INFO("hv front end: FP state/XCR0 refused by the core (0x%x), xcr0 %#llx", fr, (unsigned long long)f->xcr0);
     }
     if (flags & 0x100) {
-        static volatile SInt32 tscLogged;
-        if (OSIncrementAtomic(&tscLogged) < 3)
-            RHV_INFO("hv front end: a TSC write through hv_vcpu_write_msr(0x10) is not applied yet (hv_vm_sync_tsc is)");
+        /* hv_vcpu_set_tsc_relative writes relative offset at rw+0xc78 (zeroing rw+0xc68..0xc77);
+         * hv_vcpu_write_msr(IA32_TSC) writes absolute target TSC at rw+0xc68 (with rw+0xc78 == 0). */
+        uint64_t absTsc = 0, relOff = 0;
+        __builtin_memcpy(&absTsc, v->rw + 0xc68, sizeof(absTsc));
+        __builtin_memcpy(&relOff, v->rw + 0xc78, sizeof(relOff));
+        bzero(v->rw + 0xc68, 24);
+        uint64_t tscOff = relOff;
+        if (!(v->vcpuFlags & 2ull) && relOff == 0) {
+            uint32_t lo, hi;
+            __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
+            tscOff = absTsc - (((uint64_t)hi << 32) | lo);
+        }
+        v->tscOffset = tscOff;
+        cpu->vmcsWrite(0x2010, tscOff);
+        __builtin_memcpy(v->rw + 0xc70, &v->tscOffset, sizeof(v->tscOffset));
     }
     /* Debug registers (DR7 is a slot and went with the others). */
     if (flags & 0x40) {
@@ -1134,12 +1240,64 @@ kern_return_t tVcpuRun(void *target, uint64_t arg)
         }
     }
     const uint64_t inRax = regs.rax, inRcx = regs.rcx, inRdx = regs.rdx;       /* what the client set before this entry */
-    IOReturn rc = cpu->runEx(&v->in, &v->out);
-    if (rc != kIOReturnSuccess) {
-        static volatile SInt32 failed;
-        if (!v->vm->hyperkit && OSIncrementAtomic(&failed) < 30)
-            RHV_INFO("hv front end: run vcpu%u failed: 0x%x (rip %#llx)", v->id, rc, (unsigned long long)regs.rip);
-        return hvFromIo(rc);
+    const uint64_t runStartAbs = mach_absolute_time();
+    IOReturn rc = kIOReturnSuccess;
+    for (unsigned ionTurns = 0; ionTurns < 64; ionTurns++) {
+        rc = cpu->runEx(&v->in, &v->out, userDeadline);
+        if (rc != kIOReturnSuccess) {
+            static volatile SInt32 failed;
+            if (!v->vm->hyperkit && OSIncrementAtomic(&failed) < 30)
+                RHV_INFO("hv front end: run vcpu%u failed: 0x%x (rip %#llx)", v->id, rc, (unsigned long long)v->in.regs.rip);
+            return hvFromIo(rc);
+        }
+        if (v->vm->ionCount <= 0 || !v->vm->ionGrp)
+            break;
+        /* In-kernel PIO notifier fast path (hv_vm_add_pio_notifier): consume plain OUT exits whose Mach notification succeeds. */
+        uint64_t exitReason = 0, qual = 0, ilen = 0;
+        for (unsigned i = 0; i < RHV_RUN_NFIELDS; i++) {
+            switch (kRunFields[i]) {
+            case 0x4402: exitReason = v->out.fields[i]; break;
+            case 0x6400: qual = v->out.fields[i]; break;
+            case 0x440c: ilen = v->out.fields[i]; break;
+            default: break;
+            }
+        }
+        uint16_t port = 0;
+        uint32_t ioSz = 0;
+        if ((exitReason & 0xFFFFu) != rhv::vmx::VMX_IO || ilen == 0 || !rhv::vmx::pioOutFromQual(qual, &port, &ioSz))
+            break;
+        const uint64_t ioMask = (ioSz == 1) ? 0xFFull : (ioSz == 2) ? 0xFFFFull : 0xFFFFFFFFull;
+        if (hv_io_notifier_grp_fire(v->vm->ionGrp, port, ioSz, v->out.regs.rax & ioMask) != KERN_SUCCESS)
+            break;
+        v->in.regs = v->out.regs;
+        v->in.regs.rip += ilen;
+        const bool deadlineHit = (userDeadline != ~0ull && mach_absolute_time() >= userDeadline);
+        if (deadlineHit || hv_ast_pending() || ionTurns == 63) {
+            cpu->setRegs(&v->in.regs);
+            v->out.regs.rip = v->in.regs.rip;
+            for (unsigned i = 0; i < RHV_RUN_NFIELDS; i++) {
+                if (kRunFields[i] == 0x4402)
+                    v->out.fields[i] = deadlineHit ? rhv::vmx::VMX_PREEMPTION_TIMER : rhv::vmx::VMX_EXT_INTR;
+                else if (kRunFields[i] == 0x6400 || kRunFields[i] == 0x440c)
+                    v->out.fields[i] = 0;
+            }
+            break;
+        }
+    }
+
+    {
+        /* Update ro+0x00 (hv_vcpu_get_exec_time) and rw+0xc68/0xc70 (hv_vcpu_read_msr(IA32_TSC)). */
+        const uint64_t dtAbs = mach_absolute_time() - runStartAbs;
+        uint64_t execTotal = 0;
+        __builtin_memcpy(&execTotal, v->ro, sizeof(execTotal));
+        execTotal += dtAbs;
+        __builtin_memcpy(v->ro, &execTotal, sizeof(execTotal));
+
+        uint32_t tscLo = 0, tscHi = 0;
+        __asm__ volatile("rdtsc" : "=a"(tscLo), "=d"(tscHi));
+        const uint64_t hostTsc = ((uint64_t)tscHi << 32) | tscLo;
+        __builtin_memcpy(v->rw + 0xc68, &hostTsc, sizeof(hostTsc));
+        __builtin_memcpy(v->rw + 0xc70, &v->tscOffset, sizeof(v->tscOffset));
     }
 
     if (gDbg & 1)
@@ -1236,6 +1394,17 @@ kern_return_t tVcpuRun(void *target, uint64_t arg)
     return kHvOk;
 }
 
+kern_return_t tVcpuRun(void *target, uint64_t arg)
+{
+    (void)arg;
+    return tVcpuRunImpl(target, ~0ull, 0);
+}
+
+kern_return_t tVcpuRunUntil(void *target, uint64_t deadline)
+{
+    return tVcpuRunImpl(target, deadline, 1);
+}
+
 /* hv_vcpu_interrupt: `arg` is a mask of vCPU ids. */
 kern_return_t tVcpuInterrupt(void *target, uint64_t arg)
 {
@@ -1251,11 +1420,72 @@ kern_return_t tVcpuInterrupt(void *target, uint64_t arg)
     return kHvOk;
 }
 
-/* Callbacks the kernel makes. They must not log: `suspend` can run with interrupts off. A thread that dies leaves its vCPU to the
- * task; the task's VM is freed with the task. */
+/* Callbacks the kernel makes. `suspend` and `resume` run from acpi_sleep_kernel (interrupts off) and must not log or lock. */
 void cbNoopVcpu(void *) {}
-void cbNoopVolatile(void *, int) {}
-void cbNoop(void) {}
+
+void cbVolatileState(void *vcpu, int state)
+{
+    if (vcpu && state == 0)
+        static_cast<HvVcpu *>(vcpu)->drVolatile = 1;
+}
+
+void cbSuspend(void)
+{
+    uint32_t lo, hi;
+    __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
+    const uint64_t now = ((uint64_t)hi << 32) | lo;
+    for (unsigned s = 0; s < kMaxActiveVms; s++) {
+        HvVm *vm = gActiveVms[s];
+        if (!vm || !vm->kva[2])
+            continue;
+        volatile uint64_t *base = reinterpret_cast<volatile uint64_t *>(vm->kva[2] + 0x00);
+        volatile uint64_t *acc  = reinterpret_cast<volatile uint64_t *>(vm->kva[2] + 0x08);
+        volatile uint32_t *seq  = reinterpret_cast<volatile uint32_t *>(vm->kva[2] + 0x10);
+        *acc = *acc + (now - *base);
+        *seq = *seq + 1;
+    }
+}
+
+void cbResume(void)
+{
+    uint32_t lo, hi;
+    __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
+    const uint64_t now = ((uint64_t)hi << 32) | lo;
+    for (unsigned s = 0; s < kMaxActiveVms; s++) {
+        HvVm *vm = gActiveVms[s];
+        if (!vm || !vm->kva[2])
+            continue;
+        volatile uint64_t *base = reinterpret_cast<volatile uint64_t *>(vm->kva[2] + 0x00);
+        volatile uint32_t *seq  = reinterpret_cast<volatile uint32_t *>(vm->kva[2] + 0x10);
+        *base = now;
+        uint32_t nextSeq = *seq + 1;
+        *seq = nextSeq ? nextSeq : 1;
+    }
+}
+
+void cbThreadDestroy(void *vcpu)
+{
+    HvVcpu *v = static_cast<HvVcpu *>(vcpu);
+    if (!v || !v->vm)
+        return;
+    HvVm *vm = v->vm;
+    IOLockLock(vm->lock);
+    bool owned = (v->id < kMaxVcpus && vm->vcpu[v->id] == v);
+    if (owned) {
+        vm->vcpu[v->id] = nullptr;
+        if (vm->nVcpus)
+            vm->nVcpus--;
+        if (v->spaceId < kMaxSpaces && vm->spaceRef[v->spaceId])
+            vm->spaceRef[v->spaceId]--;
+    }
+    IOLockUnlock(vm->lock);
+    if (owned) {
+        if (v->cpu)
+            v->cpu->release();
+        IOFree(v, sizeof(HvVcpu));
+    }
+}
+
 void cbTaskDestroy(void *vm) { vmFree(static_cast<HvVm *>(vm)); }
 
 /* IOReturn of the existing VM code -> the codes the framework expects (same table as the shim). */
@@ -1282,17 +1512,26 @@ kern_return_t hvFromIo(IOReturn r)
     }
 }
 
-/* hv_vm_map_item_t: { space, uva, gpa, size, flags }, 40 bytes. Only the default address space (0) exists. */
+/* hv_vm_map_item_t: { space, uva, gpa, size, flags }, 40 bytes. Supports default space 0 and hv_vm_space_create spaces 1..63. */
 struct MapItem { uint64_t space, uva, gpa, size, flags; };
 
-kern_return_t mapItem(HvVm *vm, uint64_t arg, MapItem *it)
+kern_return_t mapItem(HvVm *vm, uint64_t arg, MapItem *it, com_overlorddev_RyzenHVVmShared **spOut)
 {
+    *spOut = nullptr;
     if (!vm)
         return kHvNoDev;
     if (copyin((user_addr_t)arg, it, sizeof(*it)))
         return kHvError;
-    if (it->space != 0 || (it->flags >> 32))
+    if (it->space >= kMaxSpaces || (it->flags >> 32))
         return kHvBadArg;
+    IOLockLock(vm->lock);
+    com_overlorddev_RyzenHVVmShared *sp = vm->spaces[it->space];
+    if (sp)
+        sp->retain();
+    IOLockUnlock(vm->lock);
+    if (!sp)
+        return kHvBadArg;
+    *spOut = sp;
     return kHvOk;
 }
 
@@ -1304,40 +1543,222 @@ inline bool apicPageSkipped(const HvVm *vm, const MapItem &it)
     return vm->parallels && it.gpa == 0xFEE00000ull && it.size == 0x1000;
 }
 
+kern_return_t tSpaceCreate(void *target, uint64_t arg)
+{
+    note(HV_TASK_TRAP, 2, arg);
+    HvVm *vm = static_cast<HvVm *>(target);
+    if (!vm)
+        return kHvNoDev;
+    IOLockLock(vm->lock);
+    uint32_t curSpaces = vm->nSpaces;
+    IOLockUnlock(vm->lock);
+    if (curSpaces >= kMaxSpaces)
+        return kHvNoRes;
+
+    IOReturn err = kIOReturnSuccess;
+    com_overlorddev_RyzenHVVmShared *sp = com_overlorddev_RyzenHVVmShared::create(RHV_VMCREATE_NO_RAM, current_task(), &err);
+    if (!sp)
+        return hvFromIo(err);
+
+    IOLockLock(vm->lock);
+    uint32_t id = 0;
+    for (uint32_t s = 1; s < kMaxSpaces; s++) {
+        if (!vm->spaces[s]) {
+            id = s;
+            vm->spaces[s] = sp;
+            vm->spaceRef[s] = 0;
+            vm->nSpaces++;
+            break;
+        }
+    }
+    IOLockUnlock(vm->lock);
+    if (!id) {
+        sp->release();
+        return kHvNoRes;
+    }
+    if (copyout(&id, (user_addr_t)arg, sizeof(id))) {
+        IOLockLock(vm->lock);
+        if (vm->spaces[id] == sp) {
+            vm->spaces[id] = nullptr;
+            vm->nSpaces--;
+        }
+        IOLockUnlock(vm->lock);
+        sp->release();
+        return kHvError;
+    }
+    return kHvOk;
+}
+
+kern_return_t tSpaceDestroy(void *target, uint64_t arg)
+{
+    note(HV_TASK_TRAP, 3, arg);
+    HvVm *vm = static_cast<HvVm *>(target);
+    if (!vm)
+        return kHvNoDev;
+    if (arg == 0 || arg >= kMaxSpaces)
+        return kHvBadArg;
+    const uint32_t id = (uint32_t)arg;
+    IOLockLock(vm->lock);
+    com_overlorddev_RyzenHVVmShared *sp = vm->spaces[id];
+    if (!sp) {
+        IOLockUnlock(vm->lock);
+        return kHvError;
+    }
+    if (vm->spaceRef[id] != 0) {
+        IOLockUnlock(vm->lock);
+        return kHvBusy;
+    }
+    vm->spaces[id] = nullptr;
+    vm->nSpaces--;
+    IOLockUnlock(vm->lock);
+    sp->release();
+    return kHvOk;
+}
+
+kern_return_t tSetSpace(void *target, uint64_t arg)
+{
+    note(HV_THREAD_TRAP, 6, arg);
+    HvVcpu *v = static_cast<HvVcpu *>(target);
+    if (!v)
+        return kHvNoDev;
+    if (arg >= kMaxSpaces)
+        return kHvBadArg;
+    const uint32_t newId = (uint32_t)arg;
+    if (v->spaceId == newId)
+        return kHvOk;
+    HvVm *vm = v->vm;
+    IOLockLock(vm->lock);
+    com_overlorddev_RyzenHVVmShared *sp = vm->spaces[newId];
+    if (!sp) {
+        IOLockUnlock(vm->lock);
+        return kHvBadArg;
+    }
+    sp->retain();
+    vm->spaceRef[newId]++;
+    IOLockUnlock(vm->lock);
+
+    IOReturn rc = v->cpu->setShared(sp);
+    IOLockLock(vm->lock);
+    if (rc == kIOReturnSuccess) {
+        const uint32_t oldId = v->spaceId;
+        v->spaceId = newId;
+        if (oldId < kMaxSpaces && vm->spaceRef[oldId])
+            vm->spaceRef[oldId]--;
+    } else if (vm->spaceRef[newId]) {
+        vm->spaceRef[newId]--;
+    }
+    IOLockUnlock(vm->lock);
+    sp->release();
+    return hvFromIo(rc);
+}
+
+/* hv_vm_add_pio_notifier / hv_vm_remove_pio_notifier: 36-byte packed user argument block. */
+struct __attribute__((packed)) PioNotifierArg {
+    uint64_t addr;
+    uint64_t size;
+    uint64_t value;
+    uint32_t portName;
+    uint32_t flags;
+    uint32_t reserved;
+};
+static_assert(sizeof(PioNotifierArg) == 0x24, "PioNotifierArg must match 36-byte ABI");
+
+kern_return_t copyinPioNotifier(uint64_t arg, hv_ion_t *out)
+{
+    PioNotifierArg u = {};
+    if (copyin((user_addr_t)arg, &u, sizeof(u)))
+        return kHvError;
+    if (!rhv::vmx::validPioNotifier(u.addr, u.size, u.value, u.flags, u.reserved))
+        return kHvBadArg;
+    out->addr = u.addr;
+    out->size = u.size;
+    out->value = u.value;
+    out->port_name = u.portName;
+    out->flags = u.flags;
+    return kHvOk;
+}
+
+kern_return_t tAddPioNotifier(void *target, uint64_t arg)
+{
+    note(HV_TASK_TRAP, 8, arg);
+    HvVm *vm = static_cast<HvVm *>(target);
+    if (!vm || !vm->ionGrp)
+        return kHvNoDev;
+    hv_ion_t ion = {};
+    kern_return_t k = copyinPioNotifier(arg, &ion);
+    if (k)
+        return k;
+    if (hv_io_notifier_grp_add(vm->ionGrp, &ion) != KERN_SUCCESS)
+        return kHvError;
+    OSIncrementAtomic(&vm->ionCount);
+    return kHvOk;
+}
+
+kern_return_t tRemPioNotifier(void *target, uint64_t arg)
+{
+    note(HV_TASK_TRAP, 9, arg);
+    HvVm *vm = static_cast<HvVm *>(target);
+    if (!vm || !vm->ionGrp)
+        return kHvNoDev;
+    hv_ion_t ion = {};
+    kern_return_t k = copyinPioNotifier(arg, &ion);
+    if (k)
+        return k;
+    if (hv_io_notifier_grp_remove(vm->ionGrp, &ion) != KERN_SUCCESS)
+        return kHvError;
+    OSDecrementAtomic(&vm->ionCount);
+    return kHvOk;
+}
+
 kern_return_t tVmMap(void *target, uint64_t arg)
 {
     note(HV_TASK_TRAP, 4, arg);
     MapItem it;
-    kern_return_t k = mapItem(static_cast<HvVm *>(target), arg, &it);
+    com_overlorddev_RyzenHVVmShared *sp = nullptr;
+    kern_return_t k = mapItem(static_cast<HvVm *>(target), arg, &it, &sp);
     if (k)
         return k;
-    if (apicPageSkipped(static_cast<HvVm *>(target), it))
+    if (apicPageSkipped(static_cast<HvVm *>(target), it)) {
+        sp->release();
         return kHvOk;
-    return hvFromIo(static_cast<HvVm *>(target)->shared->map(current_task(), it.uva, it.gpa, it.size, (uint32_t)it.flags));
+    }
+    IOReturn r = sp->map(current_task(), it.uva, it.gpa, it.size, (uint32_t)it.flags);
+    sp->release();
+    return hvFromIo(r);
 }
 
 kern_return_t tVmUnmap(void *target, uint64_t arg)
 {
     note(HV_TASK_TRAP, 5, arg);
     MapItem it;
-    kern_return_t k = mapItem(static_cast<HvVm *>(target), arg, &it);
+    com_overlorddev_RyzenHVVmShared *sp = nullptr;
+    kern_return_t k = mapItem(static_cast<HvVm *>(target), arg, &it, &sp);
     if (k)
         return k;
-    if (apicPageSkipped(static_cast<HvVm *>(target), it))
+    if (apicPageSkipped(static_cast<HvVm *>(target), it)) {
+        sp->release();
         return kHvOk;
-    return hvFromIo(static_cast<HvVm *>(target)->shared->unmap(it.gpa, it.size));
+    }
+    IOReturn r = sp->unmap(it.gpa, it.size);
+    sp->release();
+    return hvFromIo(r);
 }
 
 kern_return_t tVmProtect(void *target, uint64_t arg)
 {
     note(HV_TASK_TRAP, 6, arg);
     MapItem it;
-    kern_return_t k = mapItem(static_cast<HvVm *>(target), arg, &it);
+    com_overlorddev_RyzenHVVmShared *sp = nullptr;
+    kern_return_t k = mapItem(static_cast<HvVm *>(target), arg, &it, &sp);
     if (k)
         return k;
-    if (apicPageSkipped(static_cast<HvVm *>(target), it))
+    if (apicPageSkipped(static_cast<HvVm *>(target), it)) {
+        sp->release();
         return kHvOk;
-    return hvFromIo(static_cast<HvVm *>(target)->shared->protect(it.gpa, it.size, (uint32_t)it.flags));
+    }
+    IOReturn r = sp->protect(it.gpa, it.size, (uint32_t)it.flags);
+    sp->release();
+    return hvFromIo(r);
 }
 
 /* hv_vmx_vcpu_set_apic_address: the client tells where its virtual-APIC page is when it uses the TPR shadow. The core keeps the TPR in V_TPR and never
@@ -1359,12 +1780,12 @@ kern_return_t stub(void *target, uint64_t arg)
 }
 
 #define S(T, I) stub<T, I>
-/* Task traps: 0 vm_create, 1 vm_destroy, 4 vm_map, 5 vm_unmap, 6 vm_protect, 7 vm_sync_tsc, 12 vcpu_create, 13 vcpu_interrupt are real; the rest is logged and answered per mode. */
-const hv_trap_t kTaskTable[kTraps] = {tVmCreate, tVmDestroy, S(0, 2), S(0, 3), tVmMap, tVmUnmap, tVmProtect, tVmSyncTsc, S(0, 8), S(0, 9),
-                                      S(0, 10), S(0, 11), tVcpuCreate, tVcpuInterrupt, S(0, 14), S(0, 15)};
-/* Thread traps: 0 run, 1 run_until (the deadline is not honoured yet), 2 invalidate_tlb, 3/4 managed MSRs on/off, 10 set_msr_access, 5 vcpu_destroy, 7 read slot, 11 sync special regs, 12 capability of a writable slot are real. */
-const hv_trap_t kThreadTable[kTraps] = {tVcpuRun, tVcpuRun, tInvalidateTlb, tEnableManaged, tDisableManaged, tVcpuDestroy, S(1, 6), tReadSlot, S(1, 8),
-                                        tSetApicAddress, tSetMsrAccess, tSyncSpecial, tCapWrite, S(1, 13), S(1, 14), S(1, 15)};
+/* Task traps: 0 vm_create, 1 vm_destroy, 2/3 space_create/destroy, 4/5/6 map/unmap/protect, 7 sync_tsc, 8/9 add/rem_pio_notifier, 12 vcpu_create, 13 vcpu_interrupt. */
+const hv_trap_t kTaskTable[kTraps] = {tVmCreate, tVmDestroy, tSpaceCreate, tSpaceDestroy, tVmMap, tVmUnmap, tVmProtect, tVmSyncTsc,
+                                      tAddPioNotifier, tRemPioNotifier, S(0, 10), S(0, 11), tVcpuCreate, tVcpuInterrupt, S(0, 14), S(0, 15)};
+/* Thread traps: 0 run, 1 run_until (honours deadline), 2 invalidate_tlb, 3/4 managed MSRs, 5 vcpu_destroy, 6 set_space, 7 read slot, 9 set_apic_address, 10 set_msr_access, 11 read_drs, 12 cap_write. */
+const hv_trap_t kThreadTable[kTraps] = {tVcpuRun, tVcpuRunUntil, tInvalidateTlb, tEnableManaged, tDisableManaged, tVcpuDestroy, tSetSpace, tReadSlot,
+                                        S(1, 8), tSetApicAddress, tSetMsrAccess, tSyncSpecial, tCapWrite, S(1, 13), S(1, 14), S(1, 15)};
 #undef S
 
 } // namespace
@@ -1409,11 +1830,11 @@ static bool registerTraps()
     hv_callbacks_t cb = {};
     cb.dispatch = cbNoopVcpu;
     cb.preempt = cbNoopVcpu;
-    cb.suspend = cbNoop;
-    cb.thread_destroy = cbNoopVcpu;
+    cb.suspend = cbSuspend;
+    cb.thread_destroy = cbThreadDestroy;
     cb.task_destroy = cbTaskDestroy;
-    cb.volatile_state = cbNoopVolatile;
-    cb.resume = cbNoop;
+    cb.volatile_state = cbVolatileState;
+    cb.resume = cbResume;
     if (hv_set_callbacks(cb) != KERN_SUCCESS) {
         RHV_WARN("hv front end: hv_set_callbacks refused");
         hv_release_traps(HV_THREAD_TRAP);

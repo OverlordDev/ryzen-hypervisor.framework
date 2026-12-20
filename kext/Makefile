@@ -27,7 +27,7 @@ OPT     := -O2
 endif
 
 COMMON  := -arch x86_64 -isysroot $(SDK) -mmacosx-version-min=10.15 \
-           -mkernel -nostdinc -nostdlibinc \
+           -mkernel -nostdinc -nostdlibinc -MMD -MP \
            -I$(KFW)/Headers -I$(KFW)/PrivateHeaders \
            -DKERNEL -DKERNEL_PRIVATE -DDRIVER_PRIVATE -DAPPLE -DNeXT \
            -Wall -Wextra $(OPT)
@@ -62,6 +62,9 @@ $(KEXT): $(OBJS) Info.plist
 	../scripts/check-kext-symbols.sh $(KEXT)
 	@echo "Built $(KEXT)"
 	@echo "OpenCore loads it unsigned via Kernel -> Add, see docs/RYZENTOSH.md"
+
+DEPS    := $(OBJS:.o=.d)
+-include $(DEPS)
 
 clean:
 	rm -rf $(KEXT) $(OBJDIR)

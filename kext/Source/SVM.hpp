@@ -68,6 +68,12 @@ int ensureThisCpu();      /* also -2: this CPU was not known when SVM was enable
 uint32_t healedCount();
 
 /*
+ * Monotonically bumped whenever SVM is enabled, disabled, or resumed after sleep.
+ * Used by the per-CPU ASID allocator to force a fresh ASID generation and TLB flush.
+ */
+uint64_t asidEpoch();
+
+/*
  * The CPUs are counted once, when the kext starts. On macOS 26 the other cores are not online yet at that moment (a Ryzen 9 5900X showed "cpus=1"), so
  * SVM was turned on for CPU 0 only and a VM thread on any other CPU stopped with "SVM cannot be used on cpu N". rescan() asks every CPU that is online now,
  * probes the ones it has not seen and, if enableAll() turned SVM on before, gives them a host save area and turns it on there too.

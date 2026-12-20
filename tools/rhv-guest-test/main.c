@@ -103,7 +103,7 @@ int main(void)
     /* 1. Create the VM. Fails unless SVM is active (rhv_enable_svm=1) and we are root. */
     uint64_t createFlags = 0;     /* 0 = with the built-in 1 MiB of guest RAM */
     uint64_t out[2] = { 0, 0 };
-    uint32_t outCnt = 1;
+    uint32_t outCnt = 2;
     kr = IOConnectCallScalarMethod(conn, kRHVMethodVmCreate, &createFlags, 1, out, &outCnt);
     if (kr != KERN_SUCCESS) {
         fprintf(stderr, "VmCreate failed: 0x%x (root? rhv_enable_svm=1? see `rhv-info log`)\n", kr);

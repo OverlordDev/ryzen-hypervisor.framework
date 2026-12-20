@@ -97,28 +97,40 @@ static inline bool msrpmBit(uint32_t msr, uint32_t *byteOffset, unsigned *bit)
     return true;
 }
 
-/* Make reads and writes of `msr` native (enable) or intercepted again. The map is all-ones when nothing is native. */
-static inline bool setNative(uint8_t *msrpm, uint32_t msr, bool enable)
+/* Configure native read and write passthrough independently (MSRPM bit 0 = intercept RDMSR, bit 1 = intercept WRMSR). */
+static inline bool setAccess(uint8_t *msrpm, uint32_t msr, bool allowRead, bool allowWrite)
 {
     uint32_t off;
     unsigned bit;
     if (!msrpmBit(msr, &off, &bit) || off >= kMsrpmSize)
         return false;
-    uint8_t mask = (uint8_t)(3u << bit);            // read bit and write bit: always an even bit, so both in one byte
-    if (enable)
-        msrpm[off] &= (uint8_t)~mask;
-    else
-        msrpm[off] |= mask;
+    const uint8_t rdMask = (uint8_t)(1u << bit);
+    const uint8_t wrMask = (uint8_t)(2u << bit);
+    if (allowRead)  msrpm[off] &= (uint8_t)~rdMask; else msrpm[off] |= rdMask;
+    if (allowWrite) msrpm[off] &= (uint8_t)~wrMask; else msrpm[off] |= wrMask;
     return true;
+}
+
+/* Returns bitmask of allowed native accesses: bit 0 = read allowed, bit 1 = write allowed. */
+static inline uint32_t getAccess(const uint8_t *msrpm, uint32_t msr)
+{
+    uint32_t off;
+    unsigned bit;
+    if (!msrpmBit(msr, &off, &bit) || off >= kMsrpmSize)
+        return 0;
+    const uint32_t intercept = (uint32_t)((msrpm[off] >> bit) & 3u);
+    return (~intercept) & 3u;
+}
+
+/* Make reads and writes of `msr` native (enable) or intercepted again. The map is all-ones when nothing is native. */
+static inline bool setNative(uint8_t *msrpm, uint32_t msr, bool enable)
+{
+    return setAccess(msrpm, msr, enable, enable);
 }
 
 static inline bool isNative(const uint8_t *msrpm, uint32_t msr)
 {
-    uint32_t off;
-    unsigned bit;
-    if (!msrpmBit(msr, &off, &bit) || off >= kMsrpmSize)
-        return false;
-    return ((msrpm[off] >> bit) & 3) == 0;
+    return getAccess(msrpm, msr) == 3u;
 }
 
 } // namespace msr

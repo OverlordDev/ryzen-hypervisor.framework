@@ -78,6 +78,21 @@ int main()
                 cleared++;
     CHECK(cleared == 2 * (sizeof(all) / sizeof(all[0])));
 
+    /* Split read/write passthrough (hv_vcpu_set_msr_access): bit 0 = RDMSR, bit 1 = WRMSR. */
+    memset(map, 0xFF, sizeof(map));
+    CHECK(getAccess(map, MSR_TSC) == 0);
+    CHECK(setAccess(map, MSR_TSC, true, false));
+    CHECK(getAccess(map, MSR_TSC) == 1 && !isNative(map, MSR_TSC));
+    CHECK(setAccess(map, MSR_TSC, false, true));
+    CHECK(getAccess(map, MSR_TSC) == 2 && !isNative(map, MSR_TSC));
+    CHECK(setAccess(map, MSR_TSC, true, true));
+    CHECK(getAccess(map, MSR_TSC) == 3 && isNative(map, MSR_TSC));
+    CHECK(setAccess(map, MSR_TSC, false, false));
+    CHECK(getAccess(map, MSR_TSC) == 0);
+    for (size_t b = 0; b < sizeof(map); b++)
+        CHECK(map[b] == 0xFF);
+    CHECK(!setAccess(map, 0x2000, true, false) && getAccess(map, 0x2000) == 0);
+
     if (fails) { printf("msr_map_test: %d FAILED\n", fails); return 1; }
     printf("msr_map_test: OK\n");
     return 0;

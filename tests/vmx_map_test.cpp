@@ -228,6 +228,94 @@ void testExits()
     CHECK(!translateExit(ex(0x400 + 5), &v));
 }
 
+void testPioNotifiersAndPreemptionTimer()
+{
+    CHECK(VMX_PREEMPTION_TIMER == 52);
+
+    /* Valid PIO notifiers: 1/2/4-byte exact, ANY_VALUE, ANY_SIZE, EXIT_FULL. */
+    CHECK(validPioNotifier(0x3F8, 1, 0xFF, 0, 0));
+    CHECK(validPioNotifier(0x3F8, 2, 0xFFFF, 0, 0));
+    CHECK(validPioNotifier(0x3F8, 4, 0xFFFFFFFFull, 0, 0));
+    CHECK(validPioNotifier(0xCF8, 1, 0x12345678ull, 0x2 /*ANY_VALUE*/, 0));
+    CHECK(validPioNotifier(0xCF8, 0, 0, 0x4 /*ANY_SIZE*/, 0));
+    CHECK(validPioNotifier(0xFFFF, 2, 0x1234, 0x8 /*EXIT_FULL*/, 0));
+    CHECK(validPioNotifier(0x0080, 0, 0, 0xE /*ANY_VALUE|ANY_SIZE|EXIT_FULL*/, 0));
+
+    /* Rejected PIO notifiers: port >= 0x10000, reserved != 0, bad flags, bad width, value overflow. */
+    CHECK(!validPioNotifier(0x10000, 1, 0, 0, 0));
+    CHECK(!validPioNotifier(0x3F8, 1, 0, 0, 1));
+    CHECK(!validPioNotifier(0x3F8, 1, 0, 0x1, 0));
+    CHECK(!validPioNotifier(0x3F8, 1, 0, 0x10, 0));
+    CHECK(!validPioNotifier(0x3F8, 0, 0, 0, 0));
+    CHECK(!validPioNotifier(0x3F8, 3, 0, 0, 0));
+    CHECK(!validPioNotifier(0x3F8, 8, 0, 0, 0));
+    CHECK(!validPioNotifier(0x3F8, 1, 0x100, 0, 0));
+    CHECK(!validPioNotifier(0x3F8, 2, 0x10000, 0, 0));
+    CHECK(!validPioNotifier(0x3F8, 4, 0x100000000ull, 0, 0));
+
+    /* Decoding VMX_IO qualification for plain PIO OUT vs IN / string / REP. */
+    uint16_t port = 0;
+    uint32_t sz = 0;
+    CHECK(pioOutFromQual((0x3F8ull << 16) | 0, &port, &sz) && port == 0x3F8 && sz == 1);
+    CHECK(pioOutFromQual((0xCF8ull << 16) | 1, &port, &sz) && port == 0xCF8 && sz == 2);
+    CHECK(pioOutFromQual((0xCFCull << 16) | 3, &port, &sz) && port == 0xCFC && sz == 4);
+    CHECK(!pioOutFromQual((0x3F8ull << 16) | (1u << 3), &port, &sz));      /* IN */
+    CHECK(!pioOutFromQual((0x3F8ull << 16) | (1u << 4), &port, &sz));      /* string OUTS */
+    CHECK(!pioOutFromQual((0x3F8ull << 16) | (1u << 5), &port, &sz));      /* REP */
+    CHECK(!pioOutFromQual((0x3F8ull << 16) | 2, &port, &sz));              /* invalid size 3 */
+
+    /* Intel VMCALL (0F 01 C1) vs AMD VMMCALL (0F 01 D9) vs UD2 (0F 0B). */
+    const uint8_t vmcall[3] = { 0x0F, 0x01, 0xC1 };
+    const uint8_t vmmcall[3] = { 0x0F, 0x01, 0xD9 };
+    const uint8_t ud2[3] = { 0x0F, 0x0B, 0x90 };
+    CHECK(isIntelVmcall(vmcall));
+    CHECK(!isIntelVmcall(vmmcall));
+    CHECK(!isIntelVmcall(ud2));
+
+    /* Guest page table walker across non-paged, 32-bit, PAE, and 64-bit 4-level paging. */
+    static uint8_t mem[0x10000];
+    memset(mem, 0, sizeof(mem));
+    auto rd = [&](uint64_t gpa, void *dst, size_t len) -> bool {
+        if (gpa + len > sizeof(mem)) return false;
+        memcpy(dst, mem + gpa, len);
+        return true;
+    };
+    auto wr64 = [&](uint64_t gpa, uint64_t val) { memcpy(mem + gpa, &val, 8); };
+    auto wr32 = [&](uint64_t gpa, uint32_t val) { memcpy(mem + gpa, &val, 4); };
+
+    uint64_t gpa = 0;
+    /* Non-paged (CR0.PG = 0). */
+    CHECK(guestLinearToPhys(0x12345, 0x10, 0, 0, 0, rd, &gpa) && gpa == 0x12345);
+
+    /* 64-bit 4-level paging: PML4 @ 0x1000, PDPT @ 0x2000, PD @ 0x3000, PT @ 0x4000. */
+    wr64(0x1000 + 0 * 8, 0x2000 | 3);            /* PML4[0] -> PDPT @ 0x2000 */
+    wr64(0x2000 + 0 * 8, 0x3000 | 3);            /* PDPT[0] -> PD @ 0x3000 */
+    wr64(0x2000 + 1 * 8, 0x40000000ull | 0x83);  /* PDPT[1] -> 1 GiB huge page @ 0x40000000 */
+    wr64(0x3000 + 0 * 8, 0x4000 | 3);            /* PD[0]   -> PT @ 0x4000 */
+    wr64(0x3000 + 1 * 8, 0x200000ull | 0x83);    /* PD[1]   -> 2 MiB huge page @ 0x200000 */
+    wr64(0x4000 + 5 * 8, 0x9000 | 3);            /* PT[5]   -> 4 KiB page @ 0x9000 */
+    const uint64_t cr0Pg = (1ull << 31) | 1, cr4Pae = 1ull << 5, eferLma = 1ull << 10;
+    CHECK(guestLinearToPhys(0x5ABC, cr0Pg, 0x1000, cr4Pae, eferLma, rd, &gpa) && gpa == 0x9ABC);
+    CHECK(guestLinearToPhys(0x201234, cr0Pg, 0x1000, cr4Pae, eferLma, rd, &gpa) && gpa == 0x201234);
+    CHECK(guestLinearToPhys(0x40005678ull, cr0Pg, 0x1000, cr4Pae, eferLma, rd, &gpa) && gpa == 0x40005678ull);
+    CHECK(!guestLinearToPhys(0x6000, cr0Pg, 0x1000, cr4Pae, eferLma, rd, &gpa));  /* not present */
+
+    /* 32-bit PAE paging: PDPT @ 0x5000, PD @ 0x6000, PT @ 0x7000. */
+    wr64(0x5000 + 0 * 8, 0x6000 | 1);
+    wr64(0x6000 + 0 * 8, 0x7000 | 3);
+    wr64(0x6000 + 2 * 8, 0x400000ull | 0x83);    /* 2 MiB PAE page */
+    wr64(0x7000 + 3 * 8, 0xB000 | 3);
+    CHECK(guestLinearToPhys(0x3123, cr0Pg, 0x5000, cr4Pae, 0, rd, &gpa) && gpa == 0xB123);
+    CHECK(guestLinearToPhys(0x400345, cr0Pg, 0x5000, cr4Pae, 0, rd, &gpa) && gpa == 0x400345);
+
+    /* 32-bit non-PAE paging: PD @ 0x8000, PT @ 0x9000. */
+    wr32(0x8000 + 0 * 4, 0x9000 | 3);
+    wr32(0x8000 + 1 * 4, 0x800000u | 0x83);      /* 4 MiB PSE page */
+    wr32(0x9000 + 2 * 4, 0xC000 | 3);
+    CHECK(guestLinearToPhys(0x2456, cr0Pg, 0x8000, 1ull << 4, 0, rd, &gpa) && gpa == 0xC456);
+    CHECK(guestLinearToPhys(0x400789, cr0Pg, 0x8000, 1ull << 4, 0, rd, &gpa) && gpa == 0x800789);
+}
+
 } // namespace
 
 int main()
@@ -237,6 +325,7 @@ int main()
     testExtensionFields();
     testAccessRights();
     testExits();
+    testPioNotifiersAndPreemptionTimer();
     if (fails) {
         printf("vmx_map_test: %d FAILED\n", fails);
         return 1;

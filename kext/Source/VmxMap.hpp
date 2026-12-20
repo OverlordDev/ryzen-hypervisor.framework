@@ -206,7 +206,8 @@ enum ExitReason : uint32_t {
     VMX_NMI_WINDOW = 8, VMX_TASK_SWITCH = 9, VMX_CPUID = 10, VMX_HLT = 12, VMX_INVD = 13, VMX_INVLPG = 14,
     VMX_RDPMC = 15, VMX_RDTSC = 16, VMX_VMCALL = 18, VMX_CR_ACCESS = 28, VMX_DR_ACCESS = 29, VMX_IO = 30,
     VMX_RDMSR = 31, VMX_WRMSR = 32, VMX_INVALID_GUEST_STATE = 33, VMX_MWAIT = 36, VMX_MONITOR = 39,
-    VMX_PAUSE = 40, VMX_TPR_BELOW_THRESHOLD = 43, VMX_EPT_VIOLATION = 48, VMX_RDTSCP = 51, VMX_WBINVD = 54, VMX_XSETBV = 55
+    VMX_PAUSE = 40, VMX_TPR_BELOW_THRESHOLD = 43, VMX_EPT_VIOLATION = 48, VMX_RDTSCP = 51,
+    VMX_PREEMPTION_TIMER = 52, VMX_WBINVD = 54, VMX_XSETBV = 55
 };
 
 /* Bit 31 of the exit reason: the VM entry itself failed. */
@@ -357,6 +358,135 @@ static inline bool translateExit(const SvmExit &in, VmxExit *out)
     default:
         return false;
     }
+}
+
+/*
+ * Validation rules for an x86 PIO notifier registration (hv_vm_add_pio_notifier / hv_vm_remove_pio_notifier).
+ * Flags: bit 1 = match any value, bit 2 = match any size, bit 3 = exit to userland if Mach port queue is full.
+ * Port must fit in the 16-bit x86 I/O space (< 0x10000), reserved space word must be 0, and unless ANY_SIZE
+ * is set the access width must be 1, 2, or 4 bytes (and value must fit in `size` bytes unless ANY_VALUE is set).
+ */
+static inline bool validPioNotifier(uint64_t addr, uint64_t size, uint64_t value, uint32_t flags, uint32_t reserved)
+{
+    if (reserved != 0 || addr >= 0x10000ull || (flags & ~0xEu) != 0)
+        return false;
+    if (!(flags & 0x4u)) {
+        if (size != 1 && size != 2 && size != 4)
+            return false;
+        if (!(flags & 0x2u)) {
+            const unsigned bits = (unsigned)(size * 8);
+            if ((value >> bits) != 0)
+                return false;
+        }
+    }
+    return true;
+}
+
+/*
+ * Decodes a VMX I/O exit qualification (exit reason 30) for an in-kernel PIO notifier check.
+ * Returns true only for a plain (non-string, non-REP) OUT instruction, filling *port and *size (1/2/4 bytes).
+ */
+static inline bool pioOutFromQual(uint64_t qual, uint16_t *port, uint32_t *size)
+{
+    /* bit 3 = direction (0 = OUT, 1 = IN), bit 4 = string, bit 5 = REP */
+    if ((qual & 0x38ull) != 0)
+        return false;
+    const uint32_t sz = (uint32_t)(qual & 7u) + 1u;
+    if (sz != 1 && sz != 2 && sz != 4)
+        return false;
+    *port = (uint16_t)((qual >> 16) & 0xFFFFu);
+    *size = sz;
+    return true;
+}
+
+/* True when the 3-byte opcode is Intel VMCALL (0F 01 C1), which raises #UD on AMD SVM hardware. */
+static inline bool isIntelVmcall(const uint8_t bytes[3])
+{
+    return bytes[0] == 0x0Fu && bytes[1] == 0x01u && bytes[2] == 0xC1u;
+}
+
+/*
+ * Pure x86 guest linear -> guest physical translator (real/non-paged, 32-bit non-PAE 4K/4M, 32-bit PAE 4K/2M,
+ * and 64-bit 4-level paging 4K/2M/1G). `readPhys(gpa, dst, len)` returns true on success.
+ */
+template <typename ReadPhysFn>
+static inline bool guestLinearToPhys(uint64_t linear, uint64_t cr0, uint64_t cr3, uint64_t cr4, uint64_t efer,
+                                     ReadPhysFn readPhys, uint64_t *gpaOut)
+{
+    /* CR0.PG (bit 31) clear: flat / non-paged linear == guest physical. */
+    if ((cr0 & (1ull << 31)) == 0) {
+        *gpaOut = linear;
+        return true;
+    }
+
+    const bool lma = (efer & (1ull << 10)) != 0;   /* EFER.LMA */
+    const bool pae = (cr4 & (1ull << 5)) != 0;     /* CR4.PAE */
+    const bool pse = (cr4 & (1ull << 4)) != 0;     /* CR4.PSE */
+
+    if (lma && pae) {
+        /* 64-bit 4-level paging: PML4 -> PDPT -> PD -> PT. */
+        uint64_t table = cr3 & 0x000FFFFFFFFFF000ull;
+        const unsigned shifts[4] = { 39, 30, 21, 12 };
+        for (unsigned lvl = 0; lvl < 4; lvl++) {
+            uint64_t entry = 0;
+            const uint64_t idx = (linear >> shifts[lvl]) & 0x1FFull;
+            if (!readPhys(table + idx * 8, &entry, sizeof(entry)))
+                return false;
+            if ((entry & 1ull) == 0)
+                return false;                      /* not present */
+            if (lvl == 1 && (entry & (1ull << 7))) {
+                *gpaOut = (entry & 0x000FFFFFC0000000ull) | (linear & 0x3FFFFFFFull);   /* 1 GiB page */
+                return true;
+            }
+            if (lvl == 2 && (entry & (1ull << 7))) {
+                *gpaOut = (entry & 0x000FFFFFFFE00000ull) | (linear & 0x1FFFFFull);     /* 2 MiB page */
+                return true;
+            }
+            table = entry & 0x000FFFFFFFFFF000ull;
+        }
+        *gpaOut = table | (linear & 0xFFFull);
+        return true;
+    }
+
+    linear &= 0xFFFFFFFFull;
+    if (pae) {
+        /* 32-bit PAE paging: 4-entry PDPT -> 512-entry PD -> 512-entry PT. */
+        uint64_t pdpte = 0;
+        const uint64_t pdptBase = cr3 & 0xFFFFFFE0ull;
+        if (!readPhys(pdptBase + ((linear >> 30) & 3ull) * 8, &pdpte, sizeof(pdpte)) || !(pdpte & 1ull))
+            return false;
+        uint64_t pde = 0;
+        const uint64_t pdBase = pdpte & 0x000FFFFFFFFFF000ull;
+        if (!readPhys(pdBase + ((linear >> 21) & 0x1FFull) * 8, &pde, sizeof(pde)) || !(pde & 1ull))
+            return false;
+        if (pde & (1ull << 7)) {
+            *gpaOut = (pde & 0x000FFFFFFFE00000ull) | (linear & 0x1FFFFFull);           /* 2 MiB page */
+            return true;
+        }
+        uint64_t pte = 0;
+        const uint64_t ptBase = pde & 0x000FFFFFFFFFF000ull;
+        if (!readPhys(ptBase + ((linear >> 12) & 0x1FFull) * 8, &pte, sizeof(pte)) || !(pte & 1ull))
+            return false;
+        *gpaOut = (pte & 0x000FFFFFFFFFF000ull) | (linear & 0xFFFull);
+        return true;
+    }
+
+    /* 32-bit non-PAE paging: 1024-entry PD -> 1024-entry PT. */
+    uint32_t pde = 0;
+    const uint64_t pdBase = cr3 & 0xFFFFF000ull;
+    if (!readPhys(pdBase + ((linear >> 22) & 0x3FFull) * 4, &pde, sizeof(pde)) || !(pde & 1u))
+        return false;
+    if (pse && (pde & (1u << 7))) {
+        const uint64_t hi = (uint64_t)((pde >> 13) & 0xFFu) << 32;
+        *gpaOut = hi | (uint64_t)(pde & 0xFFC00000u) | (linear & 0x3FFFFFull);          /* 4 MiB page */
+        return true;
+    }
+    uint32_t pte = 0;
+    const uint64_t ptBase = pde & 0xFFFFF000u;
+    if (!readPhys(ptBase + ((linear >> 12) & 0x3FFull) * 4, &pte, sizeof(pte)) || !(pte & 1u))
+        return false;
+    *gpaOut = (uint64_t)(pte & 0xFFFFF000u) | (linear & 0xFFFull);
+    return true;
 }
 
 } // namespace vmx

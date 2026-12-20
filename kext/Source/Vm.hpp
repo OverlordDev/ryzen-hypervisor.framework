@@ -23,6 +23,7 @@
 #include <libkern/c++/OSObject.h>
 
 #include "../../include/RyzenHVShared.h"
+#include "Asid.hpp"
 #include "FpuState.hpp"
 #include "Npt.hpp"
 #include "VmcsState.hpp"
@@ -59,12 +60,14 @@ public:
     IORWLock           *rw() const { return fRw; }
     IOMemoryDescriptor *ramDescriptor() const { return fRam; }
     uint32_t            ramSize() const { return fRam ? RHV_GUEST_RAM_SIZE : 0; }
+    uint64_t            tlbGen() const { return __atomic_load_n(&fTlbGen, __ATOMIC_ACQUIRE); }
 
     /* hv_vm_map / unmap / protect. See RyzenHVShared.h for the exact rules. */
     IOReturn map(task_t task, uint64_t uva, uint64_t gpa, uint64_t size, uint32_t flags);
     IOReturn unmap(uint64_t gpa, uint64_t size);
     IOReturn protect(uint64_t gpa, uint64_t size, uint32_t flags);
-    /* Debugging (rhv-info hv readguest): reads guest physical memory through the nested page tables. Fails when a page is not mapped. */
+    /* Reads guest physical memory through the nested page tables. `readPhysLocked` requires fRw already held for reading. */
+    IOReturn readPhysLocked(uint64_t gpa, void *dst, size_t len);
     IOReturn readPhys(uint64_t gpa, void *dst, size_t len);
 
     /* The vCPUs, for kicking them out of the guest. attach() fails with kIOReturnNoResources when the VM is full. */
@@ -82,8 +85,10 @@ public:
 private:
     bool     setup(uint32_t flags, task_t owner);
     IOReturn mapDescriptorLocked(IOMemoryDescriptor *md, uint64_t gpa, uint64_t size, uint32_t perm);
-    static void dropPage(Backing *b);
+    static void dropPages(Backing *b, uint64_t pages);
+    static void dropPage(Backing *b) { dropPages(b, 1); }
     static void releaseOwner(void *ctx, void *owner);
+    static void releaseOwnerN(void *ctx, void *owner, uint64_t pages);
 
     uint64_t                  fId;
     task_t                    fOwner;
@@ -93,6 +98,7 @@ private:
     IOBufferMemoryDescriptor *fRam;
     rhv::npt::Table           fNpt;
     uint64_t                  fPagesMapped;
+    volatile uint64_t         fTlbGen;       /* bumped on NPT map/unmap/protect under fRw write lock */
 };
 
 class com_overlorddev_RyzenHVVm : public OSObject {
@@ -108,6 +114,7 @@ public:
                                              com_overlorddev_RyzenHVVmShared *shared, IOReturn *err);
 
     com_overlorddev_RyzenHVVmShared *shared() const { return fShared; }
+    IOReturn                         setShared(com_overlorddev_RyzenHVVmShared *next);
     uint32_t                         index() const { return fIndex; }
 
     bool init() override;
@@ -125,8 +132,8 @@ public:
     IOReturn reset(uint16_t cs, uint16_t ip);
     IOReturn getRegs(RHVRegs *out);
     IOReturn setRegs(const RHVRegs *in);
-    IOReturn run(bool skipInstruction, RHVExit *out);
-    IOReturn runEx(const RHVRunIn *in, RHVRunOut *out);            /* VmRunEx: apply, run, report in one call */
+    IOReturn run(bool skipInstruction, RHVExit *out, uint64_t userDeadline = ~0ull);
+    IOReturn runEx(const RHVRunIn *in, RHVRunOut *out, uint64_t userDeadline = ~0ull);  /* VmRunEx: apply, run, report in one call */
     IOReturn vmcsReadMany(const RHVReadMany *in, RHVReadManyOut *out);
 
     /* VMX mode (RHV_VMCREATE_VMX): the Hypervisor.framework view of the guest. */
@@ -137,12 +144,16 @@ public:
 
     /* Guest x87/SSE/AVX state and XCR0. */
     IOReturn msrOp(uint32_t op, uint32_t msr, uint64_t value, uint64_t *out);
+    /* Split read/write MSR passthrough (access bit 0 = allow RDMSR, bit 1 = allow WRMSR). */
+    IOReturn setMsrAccess(uint32_t msr, uint32_t access);
     /*
      * hv_vcpu_interrupt: no lock, called while another thread sits in run(). Besides raising the flag it sends an IPI to
      * the CPU the guest runs on: the physical interrupt makes VMRUN exit at once, instead of when the host happens to
      * take its next interrupt (up to 10 ms later, too slow for a guest that expects a 250-1000 Hz timer).
      */
     void     kick();
+    /* Lock-free TLB invalidation request (hv_vcpu_invalidate_tlb): consumed on the next VMRUN. */
+    void     invalidateTlb() { __atomic_store_n(&fNeedTlbFlush, 1, __ATOMIC_RELEASE); }
 
     IOReturn getFpu(RHVFpuState *out);
     IOReturn setFpu(const RHVFpuState *in);
@@ -164,11 +175,17 @@ private:
     uint64_t                  fGuestXcr0;
     uint64_t                  fXcr0Supported;    /* CPUID.0xD.0 EDX:EAX */
     bool                      fHasTscAux;        /* the CPU has RDTSCP, so IA32_TSC_AUX */
+    bool                      fHasXsaveOpt;      /* CPUID.0xD.1 EAX[0]: XSAVEOPT */
+    uint64_t                  fVmrunCount;       /* VMRUN counter for periodic FPU self-check */
     uint32_t                  fFpuSize;
     volatile uint32_t         fKick;
     volatile int              fRunCpu;           /* CPU inside VMRUN, -1 when none; for kick() */
     bool                      fVmx;
     rhv::GuestGprs            fGprs;
+    uint32_t                  fMaxAsids;         /* CPUID 0x8000000A EBX */
+    uint32_t                  fSvmFeatures;      /* CPUID 0x8000000A EDX (RHV_SVM_FEAT_*) */
+    rhv::asid::VcpuState      fAsid;
+    volatile uint32_t         fNeedTlbFlush;
     bool                      fFirstRun;
     bool                      fHaveNextRip;
 };

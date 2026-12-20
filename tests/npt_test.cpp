@@ -73,6 +73,13 @@ bool hwWalk(uint64_t rootPa, uint64_t gpa, uint64_t *hpa, uint32_t *perm)
     uint64_t table = rootPa;
     for (int lvl = 4; lvl >= 1; lvl--) {
         uint64_t e = ((const uint64_t *)(uintptr_t)table)[indexAt(gpa, lvl)];
+        if (lvl == 2 && (e & E_PS)) {
+            if (!(e & E_P) || !(e & E_US))
+                return false;
+            *hpa  = (e & E_ADDR_MASK_2M) | (gpa & (kLargePageMask & ~(uint64_t)0xFFF));
+            *perm = decodeLeaf(e);
+            return true;
+        }
         if (lvl > 1) {
             if (!(e & E_P) || !(e & E_RW) || !(e & E_US) || (e & E_NX))
                 return false;   /* we only ever build fully permissive upper levels */
@@ -480,6 +487,98 @@ void testMapRangeFailureAccounting()
     }
 }
 
+void testLargePages2M()
+{
+    Fake f;
+    {
+        Table t(allocatorFor(&f));
+        CHECK(t.init());
+
+        /* 1. 4 MiB contiguous aligned run -> promotes to two 2 MiB PDEs (only PML4+PDPT+PD = 3 table pages!). */
+        const Run runs[] = { { 0x40000000ull, 1024 } };
+        FakeBuf buf = { runs, 1, 0 };
+        uint64_t mapped = 0;
+        CHECK(t.mapRange(0x20000000ull, 2 * kLargePageSize, PERM_R | PERM_W, OWN1, fakeSegment, &buf, &mapped) == OK);
+        CHECK(mapped == 2 * kLargePageSize);
+        CHECK(t.mappedPages() == 1024);
+        CHECK(t.largePages() == 2);
+        CHECK(t.tablePages() == 3);   /* root + PDPT + PD, zero Level-1 PTs allocated! */
+
+        /* Verify hardware walk and lookup at start, middle, and end of both 2 MiB pages. */
+        const uint64_t offsets[] = { 0, 0x1000, 0x123000, 0x1FF000, 0x200000, 0x3FF000 };
+        for (uint64_t off : offsets) {
+            uint64_t h1 = 0, h2 = 0;
+            uint32_t p1 = 0, p2 = 0;
+            CHECK(t.lookup(0x20000000ull + off, &h1, &p1) == OWN1 && h1 == 0x40000000ull + off && p1 == (PERM_R | PERM_W));
+            CHECK(hwWalk(t.rootPa(), 0x20000000ull + off, &h2, &p2) && h2 == h1 && p2 == p1);
+        }
+
+        /* Overlap with existing 2 MiB page must fail with BUSY. */
+        CHECK(t.map(0x20100000ull, 0x90000000ull, PERM_R, OWN2) == BUSY);
+        CHECK(t.map2M(0x20000000ull, 0x90000000ull, PERM_R, OWN2) == BUSY);
+
+        /* 2. Whole-2M protectRange updates in-place without splitting (stays 2 large pages, 3 table pages). */
+        CHECK(t.protectRange(0x20000000ull, kLargePageSize, PERM_R | PERM_X) == OK);
+        CHECK(t.largePages() == 2 && t.tablePages() == 3);
+        uint64_t h = 0;
+        uint32_t p = 0;
+        CHECK(hwWalk(t.rootPa(), 0x20055000ull, &h, &p) && h == 0x40055000ull && p == (PERM_R | PERM_X));
+        /* Non-present (perm=0) 2 MiB leaf stays tracked as a 2 MiB leaf, faults in hwWalk, restores cleanly. */
+        CHECK(t.protectRange(0x20000000ull, kLargePageSize, 0) == OK);
+        CHECK(t.largePages() == 2 && t.tablePages() == 3);
+        CHECK(t.lookup(0x20055000ull, &h, &p) == OWN1 && h == 0x40055000ull && p == 0);
+        CHECK(!hwWalk(t.rootPa(), 0x20055000ull, &h, &p));
+        CHECK(t.protectRange(0x20000000ull, kLargePageSize, PERM_MASK) == OK);
+        CHECK(hwWalk(t.rootPa(), 0x20055000ull, &h, &p) && p == PERM_MASK);
+
+        /* 3. Sub-page protect splits only the first 2 MiB PDE into 512 x 4 KiB PTEs; second stays 2 MiB. */
+        CHECK(t.protectRange(0x20003000ull, 2 * 4096, PERM_R) == OK);
+        CHECK(t.largePages() == 1 && t.tablePages() == 4 && t.mappedPages() == 1024);
+        CHECK(hwWalk(t.rootPa(), 0x20002000ull, &h, &p) && p == PERM_MASK);
+        CHECK(hwWalk(t.rootPa(), 0x20003000ull, &h, &p) && h == 0x40003000ull && p == PERM_R);
+        CHECK(hwWalk(t.rootPa(), 0x20004000ull, &h, &p) && h == 0x40004000ull && p == PERM_R);
+        CHECK(hwWalk(t.rootPa(), 0x20005000ull, &h, &p) && p == PERM_MASK);
+
+        /* 4. Whole-2M unmapRange drops the second 2 MiB PDE directly with one 512-page release callback. */
+        struct RelCount { uint64_t calls = 0, pages = 0; } rc;
+        auto relCb = [](void *c, void *o, uint64_t n) {
+            CHECK(o == OWN1);
+            RelCount *r = static_cast<RelCount *>(c);
+            r->calls++;
+            r->pages += n;
+        };
+        t.unmapRange(0x20200000ull, kLargePageSize, relCb, &rc);
+        CHECK(rc.calls == 1 && rc.pages == 512);
+        CHECK(t.largePages() == 0 && t.mappedPages() == 512);
+
+        /* 5. Unmap remaining split 2 MiB region -> prunes all the way back to root only. */
+        rc = {};
+        t.unmapRange(0x20000000ull, kLargePageSize, relCb, &rc);
+        CHECK(rc.pages == 512 && t.mappedPages() == 0 && t.tablePages() == 1);
+
+        /* 6. Unaligned head (4 KiB) + 2 MiB middle + 4 KiB tail in one mapRange + clear() release count. */
+        const Run mixed[] = { { 0x601FF000ull, 514 } };
+        FakeBuf mbuf = { mixed, 1, 0 };
+        mapped = 0;
+        CHECK(t.mapRange(0x401FF000ull, 514 * 4096, PERM_R | PERM_W, OWN2, fakeSegment, &mbuf, &mapped) == OK);
+        CHECK(mapped == 514 * 4096 && t.mappedPages() == 514 && t.largePages() == 1);
+        uint64_t cleared = 0;
+        t.clear([](void *c, void *o) {
+            CHECK(o == OWN2);
+            (*static_cast<uint64_t *>(c))++;
+        }, &cleared);
+        CHECK(cleared == 514 && t.mappedPages() == 0 && t.largePages() == 0 && t.tablePages() == 1);
+
+        /* 7. OOM during 2 MiB split in protect() leaves 2 MiB entry intact and returns NO_MEMORY. */
+        CHECK(t.map2M(0x80000000ull, 0xA0000000ull, PERM_MASK, OWN1) == OK);
+        f.failAfter = f.allocs;
+        CHECK(t.protect(0x80001000ull, PERM_R) == NO_MEMORY);
+        f.failAfter = -1;
+        CHECK(t.largePages() == 1 && hwWalk(t.rootPa(), 0x80001000ull, &h, &p) && h == 0xA0001000ull && p == PERM_MASK);
+    }
+    CHECK(f.pagesLive == 0 && f.memLive == 0);
+}
+
 } // namespace
 
 int main()
@@ -494,6 +593,7 @@ int main()
     testMapRange();
     testMapRangeRandom();
     testMapRangeFailureAccounting();
+    testLargePages2M();
     if (fails) {
         printf("npt_test: %d FAILED\n", fails);
         return 1;
