@@ -16,6 +16,8 @@ int          cpu_number(void);
 uint64_t     mach_absolute_time(void);
 void         nanoseconds_to_absolutetime(uint64_t nanoseconds, uint64_t *result);
 struct task *current_task(void);
+struct thread;
+struct thread *current_thread(void);
 int          ml_set_interrupts_enabled(int enable);   /* returns the previous state */
 void         rhv_svm_vmrun(void *guestGprs, uint64_t guestVmcbPa, uint64_t hostVmcbPa);  /* SvmRun.S */
 }
