@@ -4,6 +4,7 @@
 #include <IOKit/IOMemoryDescriptor.h>
 #include <sys/proc.h>
 #include <sys/systm.h>
+#include <kern/thread.h>
 #include <string.h>
 #include <mach/kern_return.h>
 #include <pexpert/pexpert.h>
@@ -408,6 +409,56 @@ kern_return_t tVmDestroy(void *target, uint64_t arg)
 
 void fpuToPage(HvVcpu *v);
 
+/*
+ * HyperKit names each vCPU thread "vcpu:<n>" before hv_vcpu_create and aborts ("vcpu id mismatch") when the framework
+ * hands out any other index. The user-space shim reads the name with pthread_getname_np (shim/hv_shim.c:
+ * hyperkit_vcpu_hint); in the kernel the getter (thread_get_thread_name) is not exported to kexts. What is exported is
+ * thread_has_thread_name(), whose code tests the name pointer in struct thread at a field offset that moves between
+ * kernel builds; decode the offset from that code, then read the name buffer it points at. Returns -1 when the name
+ * does not have the "vcpu:<n>" form or the code was not recognised, so the caller falls back to the lowest free slot.
+ */
+int vcpuThreadHint()
+{
+    thread_t th = current_thread();
+    if (!th || !thread_has_thread_name(th))
+        return -1;
+
+    const uint8_t *code = reinterpret_cast<const uint8_t *>(&thread_has_thread_name);
+    uint32_t off = 0;
+    for (unsigned i = 0; i + 7 <= 48; i++) {
+        if (code[i] == 0x48 && code[i + 1] == 0x83 && code[i + 2] == 0xbf) {   /* cmpq $0, disp32(%rdi) */
+            off = (uint32_t)code[i + 3] | ((uint32_t)code[i + 4] << 8) |
+                  ((uint32_t)code[i + 5] << 16) | ((uint32_t)code[i + 6] << 24);
+            break;
+        }
+    }
+    if (off < 0x200 || off > 0x2000 || (off & 7))
+        return -1;
+
+    const uint8_t *namep = *reinterpret_cast<const uint8_t *const *>(reinterpret_cast<const uint8_t *>(th) + off);
+    if (!namep || (reinterpret_cast<uintptr_t>(namep) >> 47) != 0x1ffff)   /* kernel addresses only */
+        return -1;
+
+    char name[64];
+    unsigned i = 0;
+    for (; i < sizeof(name) - 1; i++) {
+        name[i] = static_cast<char>(namep[i]);
+        if (!name[i])
+            break;
+    }
+    name[i] = '\0';
+    if (strncmp(name, "vcpu:", 5) != 0)
+        return -1;
+    int n = 0;
+    unsigned digits = 0;
+    for (const char *p = name + 5; *p; p++, digits++) {
+        if (*p < '0' || *p > '9' || digits >= 2)
+            return -1;
+        n = n * 10 + (*p - '0');
+    }
+    return digits ? n : -1;
+}
+
 kern_return_t tVcpuCreate(void *target, uint64_t arg)
 {
     note(HV_TASK_TRAP, 12, arg);
@@ -439,8 +490,9 @@ kern_return_t tVcpuCreate(void *target, uint64_t arg)
             return hvFromIoEarly(err);
         }
     }
+    const int hint = vm->hyperkit ? vcpuThreadHint() : -1;
     IOLockLock(vm->lock);
-    unsigned id = 0;
+    unsigned id = (hint >= 0 && hint < (int)kMaxVcpus && !vm->vcpu[hint]) ? (unsigned)hint : 0;
     while (id < kMaxVcpus && vm->vcpu[id])
         id++;
     if (id == kMaxVcpus) {
